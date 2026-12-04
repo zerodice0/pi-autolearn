@@ -4,6 +4,7 @@
   "type": "module",
   "private": true,
   "description": "Record agent lessons as Markdown notes in an Obsidian vault (lesson_search / lesson_record)",
+  "license": "MIT",
   "pi": { "extensions": ["./index.ts"] },
   "scripts": { "typecheck": "tsc --noEmit -p ." },
   "peerDependencies": {

@@ -153,3 +153,7 @@ pi -ne -e ./index.ts   # 이 확장만 불러와서 실행
 ## v1에서 바뀐 점
 
 v1의 `manage_skill`과 `learn` 도구, managed-skills 스킬 경로 등록, `learned.md` 주입은 제거했습니다. 기존 `~/.pi/agent/managed-skills`와 `~/.pi/agent/memories` 디렉터리는 지우지 않으므로 필요하면 직접 정리합니다.
+
+## 라이선스
+
+MIT
