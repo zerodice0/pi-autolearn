@@ -1,0 +1,1717 @@
+/**
+ * pi-autolearn v2 — pure logic (no pi API).
+ * Spec: docs/LESSONS.md
+ */
+import { execFileSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+
+// ---------------------------------------------------------------- limits
+
+const SEGMENT = "[a-z0-9][a-z0-9-]{0,47}";
+/** A topic is one name, or `<group>/<name>` for a note in a group directory such as a project's. */
+export const TOPIC_RE = new RegExp(`^${SEGMENT}(?:/${SEGMENT})?$`);
+const SEGMENT_RE = new RegExp(`^${SEGMENT}$`);
+const FOLDER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+export const MAX_TITLE = 80;
+export const MAX_BODY = 1000;
+export const MAX_DESCRIPTION = 120;
+export const NOTE_WARN_BYTES = 24 * 1024;
+export const SEARCH_MAX_BYTES = 8 * 1024;
+export const SEARCH_DEFAULT_LIMIT = 8;
+export const SEARCH_MAX_LIMIT = 20;
+export const PROMPT_MAX_CHARS = 3000;
+
+// ---------------------------------------------------------------- config
+
+export interface Rule {
+	prefix: string;
+	vault: string;
+	folder?: string;
+	exclusive?: boolean;
+}
+
+export interface Config {
+	enabled: boolean;
+	autoContinue: boolean;
+	/** Run an automatic tidy turn when the lessons need maintenance (at most once a day per folder). */
+	autoTidy: boolean;
+	minToolCalls: number;
+	/** Run a capture turn before a compaction announced on the `compaction:gate` event bus channel. */
+	compactCapture: boolean;
+	/** Tool calls since the last capture that a compaction needs before it gets a capture turn. */
+	compactMinToolCalls: number;
+	host?: string;
+	folder: string;
+	vaults: Record<string, string>;
+	rules: Rule[];
+	projects: Record<string, string | false>;
+	/** Vault for projects without a rule or a stored choice. Set by the first vault prompt; `false` = always ask. */
+	defaultVault?: string | false;
+	/** Project root → the topic (or group directory) name used for that project's lessons. */
+	projectTopics: Record<string, string>;
+	/** v1 key, unused; only reported by `/autolearn status`. */
+	legacyLessonsDir?: string;
+}
+
+/** No built-in rules: every rule comes from `autolearn.json`. */
+export const DEFAULT_RULES: Rule[] = [];
+
+type Raw = Record<string, unknown>;
+const isObj = (v: unknown): v is Raw => typeof v === "object" && v !== null && !Array.isArray(v);
+
+export function parseConfig(raw: unknown): Config {
+	const r = isObj(raw) ? raw : {};
+	const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+	const vaults: Record<string, string> = Object.create(null);
+	if (isObj(r.vaults)) for (const [k, v] of Object.entries(r.vaults)) if (str(v)) vaults[k] = str(v)!;
+	const projects: Record<string, string | false> = Object.create(null);
+	if (isObj(r.projects))
+		for (const [k, v] of Object.entries(r.projects)) if (v === false || str(v)) projects[k] = v === false ? false : str(v)!;
+	const projectTopics: Record<string, string> = Object.create(null);
+	if (isObj(r.projectTopics))
+		for (const [k, v] of Object.entries(r.projectTopics)) {
+			const t = str(v)?.toLowerCase();
+			if (t && SEGMENT_RE.test(t)) projectTopics[k] = t;
+		}
+	const rules: Rule[] = Array.isArray(r.rules)
+		? r.rules.filter(isObj).flatMap((x) =>
+				str(x.prefix) && str(x.vault)
+					? [{ prefix: str(x.prefix)!, vault: str(x.vault)!, folder: str(x.folder), exclusive: x.exclusive === true }]
+					: [],
+			)
+		: DEFAULT_RULES.map((x) => ({ ...x }));
+	return {
+		enabled: typeof r.enabled === "boolean" ? r.enabled : true,
+		autoContinue: typeof r.autoContinue === "boolean" ? r.autoContinue : false,
+		autoTidy: typeof r.autoTidy === "boolean" ? r.autoTidy : true,
+		minToolCalls: Number.isSafeInteger(r.minToolCalls) && Number(r.minToolCalls) >= 0 ? Number(r.minToolCalls) : 5,
+		compactCapture: typeof r.compactCapture === "boolean" ? r.compactCapture : true,
+		compactMinToolCalls:
+			Number.isSafeInteger(r.compactMinToolCalls) && Number(r.compactMinToolCalls) >= 0 ? Number(r.compactMinToolCalls) : 10,
+		host: str(r.host),
+		folder: str(r.folder) ?? "agent-lessons",
+		vaults,
+		rules,
+		projects,
+		defaultVault: r.defaultVault === false ? false : str(r.defaultVault),
+		projectTopics,
+		legacyLessonsDir: str(r.lessonsDir),
+	};
+}
+
+function readRawConfig(file: string): Raw {
+	let text: string;
+	try {
+		text = fs.readFileSync(file, "utf8");
+	} catch (e: any) {
+		if (e?.code === "ENOENT") return {};
+		throw e;
+	}
+	const raw = JSON.parse(text);
+	if (!isObj(raw)) throw new Error(`${file} is not a JSON object`);
+	return raw;
+}
+
+/** A missing config gives the defaults; an unreadable or invalid one throws. */
+export function loadConfig(file: string): Config {
+	return parseConfig(readRawConfig(file));
+}
+
+/**
+ * Read the raw JSON, apply `mutate`, write it back atomically. Unknown keys are kept.
+ * Refuses to overwrite a file that is not valid JSON.
+ */
+export function updateConfig(file: string, mutate: (raw: Raw) => void): Config {
+	const raw = readRawConfig(file);
+	mutate(raw);
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+	const fd = fs.openSync(tmp, "wx", 0o600); // never reuses an existing path, so the temp is ours to remove
+	try {
+		try {
+			fs.writeFileSync(fd, `${JSON.stringify(raw, null, 2)}\n`);
+		} finally {
+			fs.closeSync(fd);
+		}
+		fs.renameSync(tmp, file);
+	} catch (e) {
+		fs.rmSync(tmp, { force: true });
+		throw e;
+	}
+	return parseConfig(raw);
+}
+
+/** Set (or clear with `undefined`) the stored vault choice for a project root. */
+export function setProjectChoice(file: string, root: string, value: string | false | undefined): Config {
+	return updateConfig(file, (raw) => {
+		const projects = isObj(raw.projects) ? raw.projects : {};
+		if (value === undefined) delete projects[root];
+		else projects[root] = value;
+		raw.projects = projects;
+	});
+}
+
+export function hostName(cfg: Config): string {
+	return cfg.host ?? (os.hostname().split(".")[0] || "unknown");
+}
+
+// ---------------------------------------------------------------- paths
+
+export function expandHome(p: string, home = os.homedir()): string {
+	return p === "~" ? home : p.startsWith("~/") ? path.join(home, p.slice(2)) : p;
+}
+
+function realOrResolved(p: string): string {
+	try {
+		return fs.realpathSync(p);
+	} catch {
+		return path.resolve(p);
+	}
+}
+
+export function isInside(child: string, parent: string): boolean {
+	const rel = path.relative(parent, child);
+	return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+// ---------------------------------------------------------------- vault discovery
+
+export function obsidianConfigPaths(home = os.homedir(), platform: NodeJS.Platform = process.platform): string[] {
+	if (platform === "darwin") return [path.join(home, "Library/Application Support/obsidian/obsidian.json")];
+	if (platform === "linux")
+		return [
+			path.join(home, ".config/obsidian/obsidian.json"),
+			path.join(home, ".var/app/md.obsidian.Obsidian/config/obsidian/obsidian.json"),
+		];
+	return [];
+}
+
+const isDir = (p: string) => {
+	try {
+		return fs.statSync(p).isDirectory();
+	} catch {
+		return false;
+	}
+};
+
+/** name → absolute (realpath) vault directory. Config `vaults` win over Obsidian's list. */
+export function discoverVaults(
+	cfg: Config,
+	opts: { home?: string; platform?: NodeJS.Platform } = {},
+): Record<string, string> {
+	const home = opts.home ?? os.homedir();
+	const out: Record<string, string> = Object.create(null);
+	for (const file of obsidianConfigPaths(home, opts.platform)) {
+		let json: unknown;
+		try {
+			json = JSON.parse(fs.readFileSync(file, "utf8"));
+		} catch {
+			continue;
+		}
+		const vaults = isObj(json) && isObj(json.vaults) ? json.vaults : {};
+		for (const v of Object.values(vaults)) {
+			const p = isObj(v) && typeof v.path === "string" ? v.path : undefined;
+			if (!p || !isDir(p)) continue;
+			const name = path.basename(p);
+			out[name] ??= fs.realpathSync(p);
+		}
+	}
+	for (const [name, p] of Object.entries(cfg.vaults)) {
+		const abs = expandHome(p, home);
+		if (isDir(abs)) out[name] = fs.realpathSync(abs);
+		else delete out[name];
+	}
+	return out;
+}
+
+// ---------------------------------------------------------------- project root
+
+function git(cwd: string, args: string[]): string | undefined {
+	try {
+		return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export function projectRoot(cwd: string): string {
+	const common = git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+	if (common && (common.endsWith("/.git") || common.endsWith(`${path.sep}.git`))) return realOrResolved(path.dirname(common));
+	const top = git(cwd, ["rev-parse", "--show-toplevel"]);
+	return realOrResolved(top ?? cwd);
+}
+
+export function projectSlug(root: string): string {
+	return (
+		path
+			.basename(root)
+			.toLowerCase()
+			.replace(/[^a-z0-9-]+/g, "-")
+			.replace(/^-+|-+$/g, "") || "project"
+	);
+}
+
+export const PROJECT_PREFIX = "project-";
+/** The prefix used before 0.6.0. Topics that still carry it count as project topics too. */
+export const LEGACY_PROJECT_PREFIX = "proj-";
+
+/** True for `project-*` and legacy `proj-*` topics, judged by the group name for subtopics. */
+export function isProjectTopic(topic: string): boolean {
+	const head = topic.split("/")[0];
+	return head.startsWith(PROJECT_PREFIX) || head.startsWith(LEGACY_PROJECT_PREFIX);
+}
+
+const prefixed = (prefix: string, slug: string) => `${prefix}${slug}`.slice(0, 48).replace(/-+$/, "");
+const hasFamily = (topics: string[], p: string) => topics.some((t) => t === p || t.startsWith(`${p}/`) || t.startsWith(`${p}-`));
+
+/**
+ * The project's topic: `projectTopics[root]` if set, otherwise `project-<slug>` cut to the length limit.
+ * While a vault still holds only the legacy `proj-<slug>` topic (and nothing under the new name),
+ * that legacy name is kept so the project's lessons do not split across two names.
+ */
+export function projectTopic(root: string, projectTopics: Record<string, string> = {}, existing: string[] = []): string {
+	if (projectTopics[root]) return projectTopics[root];
+	const slug = projectSlug(root);
+	const modern = prefixed(PROJECT_PREFIX, slug);
+	const legacy = prefixed(LEGACY_PROJECT_PREFIX, slug);
+	return !hasFamily(existing, modern) && hasFamily(existing, legacy) ? legacy : modern;
+}
+
+// ---------------------------------------------------------------- rules & resolution
+
+export function matchRule(root: string, rules: Rule[], home = os.homedir()): Rule | undefined {
+	return rules.find((r) => {
+		const prefix = realOrResolved(expandHome(r.prefix, home).replace(/\/+$/, "") || "/");
+		return isInside(root, prefix);
+	});
+}
+
+const has = (o: object, k: string) => Object.hasOwn(o, k);
+
+/** Is `name` an exclusive (rule-only) vault, by name or by the same physical directory? */
+export function isExclusive(name: string, rules: Rule[], vaults: Record<string, string>): boolean {
+	return rules.some(
+		(r) => r.exclusive && (r.vault === name || (has(vaults, r.vault) && has(vaults, name) && vaults[r.vault] === vaults[name])),
+	);
+}
+
+/** Vault names a user may pick for a project without a rule. */
+export function vaultChoices(cfg: Config, vaults: Record<string, string>): string[] {
+	return Object.keys(vaults)
+		.filter((n) => !isExclusive(n, cfg.rules, vaults))
+		.sort();
+}
+
+export interface Target {
+	vault: string;
+	vaultPath: string;
+	folder: string;
+	/** Absolute lessons folder: <vaultPath>/<folder>. */
+	dir: string;
+}
+
+export type Resolution =
+	| ({ kind: "on"; ruled: boolean } & Target)
+	| { kind: "off"; ruled: boolean; reason: string }
+	| { kind: "ask" };
+
+/**
+ * The vault for projects without a rule or a stored choice: `defaultVault`, or — for configs written
+ * before it existed — the one vault every stored project choice agrees on.
+ */
+export function defaultVaultOf(cfg: Config): string | undefined {
+	if (cfg.defaultVault !== undefined) return cfg.defaultVault || undefined;
+	const chosen = new Set(Object.values(cfg.projects).filter((v): v is string => typeof v === "string"));
+	return chosen.size === 1 ? [...chosen][0] : undefined;
+}
+
+export function resolveProject(
+	root: string,
+	cfg: Config,
+	vaults: Record<string, string>,
+	home = os.homedir(),
+): Resolution {
+	const target = (vault: string, folder: string, ruled: boolean): Resolution => {
+		if (!FOLDER_RE.test(folder))
+			return { kind: "off", ruled, reason: `교훈 폴더 이름 "${folder}"이 올바르지 않음` };
+		const vaultPath = has(vaults, vault) ? vaults[vault] : undefined;
+		if (!vaultPath) return { kind: "off", ruled, reason: `vault "${vault}"의 경로를 찾을 수 없음` };
+		return { kind: "on", ruled, vault, vaultPath, folder, dir: path.join(vaultPath, folder) };
+	};
+	if (!cfg.enabled) return { kind: "off", ruled: false, reason: "autolearn이 꺼져 있음 (/autolearn on)" };
+	const rule = matchRule(root, cfg.rules, home);
+	if (rule) return target(rule.vault, rule.folder ?? cfg.folder, true);
+	const stored = has(cfg.projects, root) ? cfg.projects[root] : undefined;
+	if (stored === false) return { kind: "off", ruled: false, reason: "이 프로젝트에서는 기록하지 않도록 설정됨" };
+	const choice = stored ?? defaultVaultOf(cfg);
+	if (choice === undefined) return { kind: "ask" };
+	if (isExclusive(choice, cfg.rules, vaults))
+		return { kind: "off", ruled: false, reason: `vault "${choice}"는 규칙 전용(exclusive)이라 이 프로젝트에서 쓸 수 없음` };
+	return target(choice, cfg.folder, false);
+}
+
+// ---------------------------------------------------------------- note format
+
+export interface Lesson {
+	title: string;
+	/** Meta line without the surrounding `*`. Empty if the section has none. */
+	meta: string;
+	body: string;
+}
+
+export interface Note {
+	topic: string;
+	description: string;
+	/** Frontmatter lines other than `description`, kept as-is. */
+	frontExtra: string[];
+	/** Text between `# <topic>` and the first lesson. */
+	intro: string;
+	lessons: Lesson[];
+}
+
+const FENCE_RE = /^ {0,3}(`{3,}|~{3,})/;
+
+/** Calls `fn(line, inFence)` for each line, tracking fenced code blocks. Returns true if a fence is left open. */
+function eachLine(lines: string[], fn: (line: string, inFence: boolean) => void): boolean {
+	let fence: string | undefined;
+	for (const line of lines) {
+		const m = FENCE_RE.exec(line);
+		if (fence) {
+			fn(line, true);
+			if (m && m[1][0] === fence[0] && m[1].length >= fence.length && !line.slice(m[0].length).trim()) fence = undefined;
+		} else if (m) {
+			fn(line, true);
+			fence = m[1];
+		} else fn(line, false);
+	}
+	return fence !== undefined;
+}
+
+/** Drop leading blank lines and trailing whitespace. */
+const trimBlock = (s: string) => s.replace(/^(?:[ \t]*\n)+/, "").trimEnd();
+
+function yamlString(v: string): string {
+	if (v === "" || /^[\s\-?:,[\]{}#&*!|>'"%@`]|: | #|:$|\s$/.test(v)) return JSON.stringify(v);
+	return v;
+}
+
+function yamlUnquote(v: string): string {
+	const s = v.trim();
+	if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+		try {
+			return String(JSON.parse(s));
+		} catch {
+			return s.slice(1, -1);
+		}
+	}
+	if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) return s.slice(1, -1).replace(/''/g, "'");
+	return s;
+}
+
+export function parseNote(text: string, topic: string): Note {
+	return parseNoteChecked(text, topic).note;
+}
+
+/**
+ * Parse a note and report why rewriting it would lose content: text before `# <topic>`
+ * (including an unclosed frontmatter block) is dropped, and an unclosed fence swallows later lessons.
+ */
+export function parseNoteChecked(text: string, topic: string): { note: Note; problem?: string } {
+	let lines = text.replace(/\r\n?/g, "\n").split("\n");
+	let description = "";
+	const frontExtra: string[] = [];
+	if (lines[0]?.trimEnd() === "---") {
+		const end = lines.findIndex((l, i) => i > 0 && l.trimEnd() === "---");
+		if (end > 0) {
+			for (const l of lines.slice(1, end)) {
+				const m = /^description:(.*)$/.exec(l);
+				if (m) description = given(yamlUnquote(m[1])) ?? "";
+				else frontExtra.push(l);
+			}
+			lines = lines.slice(end + 1);
+		}
+	}
+	const intro: string[] = [];
+	const sections: { title: string; lines: string[] }[] = [];
+	let seenH1 = false;
+	let dropped = false;
+	const openFence = eachLine(lines, (line, inFence) => {
+		if (!inFence && !seenH1 && !sections.length && /^# /.test(line)) {
+			seenH1 = true;
+			return;
+		}
+		const h2 = inFence ? null : /^## (.*)$/.exec(line);
+		if (h2) sections.push({ title: h2[1].trim(), lines: [] });
+		else if (sections.length) sections[sections.length - 1].lines.push(line);
+		else if (seenH1) intro.push(line);
+		else if (line.trim()) dropped = true;
+	});
+	const lessons = sections.map(({ title, lines: ls }) => {
+		const m = ls.length ? /^\*(.+)\*$/.exec(ls[0].trim()) : null;
+		return { title, meta: m ? m[1] : "", body: trimBlock((m ? ls.slice(1) : ls).join("\n")) };
+	});
+	const note = { topic, description, frontExtra, intro: trimBlock(intro.join("\n")), lessons };
+	const problem = openFence
+		? "has an unclosed code fence"
+		: dropped
+			? "has text outside the frontmatter before `# <topic>` (unclosed frontmatter or missing H1)"
+			: undefined;
+	return { note, problem };
+}
+
+function lessonText(l: Lesson): string {
+	return [`## ${l.title}`, ...(l.meta ? [`*${l.meta}*`] : []), ...(l.body ? ["", l.body] : [])].join("\n");
+}
+
+export function serializeNote(n: Note): string {
+	let out = ["---", `description: ${yamlString(n.description)}`, ...n.frontExtra, "---", `# ${n.topic}`].join("\n");
+	out += "\n";
+	if (n.intro) out += `\n${n.intro}\n`;
+	for (const l of n.lessons) out += `\n${lessonText(l)}\n`;
+	return out;
+}
+
+// ---------------------------------------------------------------- sanitizing
+
+const INVISIBLE = "\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u2069\\uFEFF";
+const LINE_CTRL = new RegExp(`[\\p{Cc}${INVISIBLE}]`, "gu");
+const BLOCK_CTRL = new RegExp(`[\\u0000-\\u0008\\u000B-\\u001F\\u007F-\\u009F${INVISIBLE}]`, "gu");
+
+export function cleanLine(s: string): string {
+	return s.replace(LINE_CTRL, " ").replace(/\s+/g, " ").trim();
+}
+
+export function cleanBody(s: string): string {
+	return trimBlock(s.replace(/\r\n?/g, "\n").replace(BLOCK_CTRL, ""));
+}
+
+const sameTitle = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+
+// ---------------------------------------------------------------- file safety
+
+const locks = new Map<string, Promise<unknown>>();
+
+/** Serialize async work per key within this process. */
+export function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+	const prev = locks.get(key) ?? Promise.resolve();
+	const next = prev.then(fn); // stored promises never reject
+	const settled = next.catch(() => {});
+	locks.set(key, settled);
+	void settled.finally(() => {
+		if (locks.get(key) === settled) locks.delete(key);
+	});
+	return next;
+}
+
+export interface Dirs {
+	/** realpath of the lessons folder */
+	dir: string;
+	/** realpath of <dir>/topics */
+	topics: string;
+}
+
+/**
+ * Create (if needed) and verify the lessons folder and its `topics/` directory.
+ * Both must resolve inside the vault without symlink escapes.
+ */
+export async function prepareDirs(vaultPath: string, dir: string): Promise<Dirs> {
+	const vaultReal = await fsp.realpath(vaultPath);
+	await fsp.mkdir(dir, { recursive: true });
+	const dirReal = await fsp.realpath(dir);
+	if (!isInside(dirReal, vaultReal) || dirReal === vaultReal)
+		throw new Error(`Lessons folder ${dir} resolves outside the vault (${dirReal}); refusing to write.`);
+	const topics = path.join(dirReal, "topics");
+	await fsp.mkdir(topics, { recursive: true });
+	const topicsReal = await fsp.realpath(topics);
+	if (topicsReal !== topics) throw new Error(`${topics} is a symlink (${topicsReal}); refusing to write.`);
+	return { dir: dirReal, topics };
+}
+
+/**
+ * Verify an existing lessons folder without creating anything (for reads).
+ * Returns the realpath'd folders, or undefined if the folder does not exist yet.
+ */
+export function checkDirs(vaultPath: string, dir: string): Dirs | undefined {
+	if (!fs.existsSync(dir)) return undefined;
+	const vaultReal = fs.realpathSync(vaultPath);
+	const dirReal = fs.realpathSync(dir);
+	if (!isInside(dirReal, vaultReal) || dirReal === vaultReal)
+		throw new Error(`Lessons folder ${dir} resolves outside the vault (${dirReal}); refusing to read.`);
+	return { dir: dirReal, topics: path.join(dirReal, "topics") };
+}
+
+const lstatOrNull = async (p: string) =>
+	fsp.lstat(p).catch((e) => {
+		if (e?.code === "ENOENT") return null;
+		throw e;
+	});
+
+/** Write via temp file + rename. Refuses to replace anything but a regular file. */
+async function atomicWrite(file: string, content: string): Promise<void> {
+	const st = await lstatOrNull(file);
+	if (st && !st.isFile()) throw new Error(`${file} is not a regular file (symlink?); refusing to write.`);
+	const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
+	const fh = await fsp.open(tmp, "wx"); // never reuses an existing path, so the temp is ours to remove
+	try {
+		try {
+			await fh.writeFile(content);
+		} finally {
+			await fh.close();
+		}
+		await fsp.rename(tmp, file);
+	} catch (e) {
+		await fsp.rm(tmp, { force: true });
+		throw e;
+	}
+}
+
+/**
+ * Read a note without following a symlink, and only if it is a regular file with a single link
+ * (a hard link could expose a file from outside the lessons folder). Returns undefined if absent.
+ */
+export function readRegularFile(file: string): string | undefined {
+	let fd: number;
+	try {
+		fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+	} catch (e: any) {
+		if (e?.code === "ENOENT") return undefined;
+		if (e?.code === "ELOOP") throw new Error(`${file} is a symlink; refusing to use it.`);
+		throw e;
+	}
+	try {
+		const st = fs.fstatSync(fd);
+		if (!st.isFile()) throw new Error(`${file} is not a regular file; refusing to use it.`);
+		if (st.nlink > 1) throw new Error(`${file} has ${st.nlink} hard links; refusing to use it.`);
+		return fs.readFileSync(fd, "utf8");
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+// ---------------------------------------------------------------- reading topics
+
+export interface TopicInfo {
+	topic: string;
+	description: string;
+	count: number;
+	bytes: number;
+}
+
+/** `topics/` under `dir`, or undefined if it is missing or is a symlink. */
+const lstatQuiet = (p: string) => {
+	try {
+		return fs.lstatSync(p);
+	} catch {
+		return undefined;
+	}
+};
+
+function topicsDirOf(dir: string): string | undefined {
+	const topics = path.join(dir, "topics");
+	return lstatQuiet(topics)?.isDirectory() ? topics : undefined;
+}
+
+/** Regular `.md` files with valid names directly in `dir` (symlinks skipped). */
+function mdFiles(dir: string): string[] {
+	try {
+		return fs
+			.readdirSync(dir, { withFileTypes: true })
+			.filter((d) => d.isFile() && d.name.endsWith(".md") && SEGMENT_RE.test(d.name.slice(0, -3)))
+			.map((d) => d.name);
+	} catch {
+		return [];
+	}
+}
+
+/** `topics/*.md` and `topics/<group>/*.md` (one level; symlinked directories skipped), as paths relative to `topics/`. */
+function topicFiles(topicsDir: string): string[] {
+	const out = mdFiles(topicsDir);
+	try {
+		for (const d of fs.readdirSync(topicsDir, { withFileTypes: true }))
+			if (d.isDirectory() && SEGMENT_RE.test(d.name)) out.push(...mdFiles(path.join(topicsDir, d.name)).map((f) => `${d.name}/${f}`));
+	} catch {}
+	return out.sort();
+}
+
+/** Parse the notes in `<dir>/topics` (dir should come from checkDirs/prepareDirs). Unsafe files are skipped. */
+export function readNotes(dir: string, topic?: string): Note[] {
+	const topicsDir = topicsDirOf(dir);
+	if (!topicsDir) return [];
+	return topicFiles(topicsDir)
+		// A group name also selects every note in that group directory.
+		.filter((f) => !topic || f === `${topic}.md` || f.startsWith(`${topic}/`))
+		.flatMap((f) => {
+			try {
+				const text = readRegularFile(path.join(topicsDir, f));
+				return text === undefined ? [] : [parseNote(text, f.slice(0, -3))];
+			} catch {
+				return [];
+			}
+		});
+}
+
+/** Topic list; each note's parse is cached by its mtime and size. */
+export class TopicCache {
+	private entries = new Map<string, { files: Map<string, { mtime: number; info: TopicInfo }> }>();
+
+	list(dir: string): TopicInfo[] {
+		const topicsDir = path.join(dir, "topics");
+		const dirSt = lstatQuiet(topicsDir);
+		if (!dirSt?.isDirectory()) {
+			this.entries.delete(dir);
+			return [];
+		}
+		// Listing is cheap and must also see changes inside group directories; parsing is what the cache saves.
+		let e = this.entries.get(dir);
+		if (!e) this.entries.set(dir, (e = { files: new Map() }));
+		const out: TopicInfo[] = [];
+		const files = new Map<string, { mtime: number; info: TopicInfo }>();
+		for (const name of topicFiles(topicsDir)) {
+			const file = path.join(topicsDir, name);
+			try {
+				const st = fs.lstatSync(file);
+				if (!st.isFile() || st.nlink > 1) continue;
+				let c = e.files.get(name);
+				if (!c || c.mtime !== st.mtimeMs || c.info.bytes !== st.size) {
+					const text = readRegularFile(file);
+					if (text === undefined) continue;
+					const note = parseNote(text, name.slice(0, -3));
+					c = { mtime: st.mtimeMs, info: { topic: note.topic, description: note.description, count: note.lessons.length, bytes: st.size } };
+				}
+				files.set(name, c);
+				out.push(c.info);
+			} catch {}
+		}
+		e.files = files;
+		return out;
+	}
+}
+
+// ---------------------------------------------------------------- record
+
+export interface RecordInput {
+	action: "add" | "replace" | "delete" | "move";
+	topic: string;
+	title: string;
+	body?: string;
+	/** Description of `topic` (add/replace) or of `toTopic` (move). Required when that topic is new. */
+	description?: string;
+	/** Destination topic for `move`. */
+	toTopic?: string;
+	/** New title for `replace`. */
+	newTitle?: string;
+	/** `add` only: record even though similar lessons exist. */
+	force?: boolean;
+}
+
+export interface RecordEnv {
+	vaultPath: string;
+	/** Lessons folder (<vault>/<folder>). */
+	dir: string;
+	project: string;
+	host: string;
+	now?: Date;
+	/** `replace` keeps the lesson's date (a tidy turn merging lessons learns nothing new). */
+	keepDate?: boolean;
+}
+
+export interface RecordResult {
+	path: string;
+	message: string;
+	warning?: string;
+}
+
+function today(d: Date): string {
+	const p = (n: number) => String(n).padStart(2, "0");
+	return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+const metaPart = (s: string) => cleanLine(s).replace(/[*·]/g, "").trim() || "unknown";
+
+export function metaLine(env: RecordEnv): string {
+	return `${today(env.now ?? new Date())} · ${metaPart(env.project)} · ${metaPart(env.host)}`;
+}
+
+/** Date at the start of a meta line (`YYYY-MM-DD · …`), or "" if there is none. */
+export function lessonDate(meta: string): string {
+	return /^(\d{4}-\d{2}-\d{2})\b/.exec(meta.trim())?.[1] ?? "";
+}
+
+/**
+ * Meta line of a replaced lesson: today's date (the old one with `keepDate`), keeping the project,
+ * host and markers of where the lesson was first learned. A meta line without a date is rewritten.
+ */
+export function replacedMeta(old: string, env: RecordEnv): string {
+	const date = lessonDate(old);
+	if (!date) return metaLine(env);
+	const rest = old.trim().slice(date.length).replace(/^\s*·\s*/, "").trim();
+	const day = env.keepDate ? date : today(env.now ?? new Date());
+	return `${day} · ${rest || `${metaPart(env.project)} · ${metaPart(env.host)}`}`;
+}
+
+function checkBody(body: string) {
+	if (!body) throw new Error("body is required for add/replace.");
+	if (body.length > MAX_BODY) throw new Error(`body is ${body.length} characters; the limit is ${MAX_BODY}.`);
+	const open = eachLine(body.split("\n"), (line, inFence) => {
+		if (!inFence && /^ {0,3}#{1,2}(\s|$)/.test(line))
+			throw new Error("body must not contain level-1/2 headings (`#`, `##`); use `###` or lower.");
+	});
+	if (open) throw new Error("body has an unclosed code fence (``` or ~~~); close it.");
+}
+
+function show(topic: string, l: Lesson): string {
+	return `### ${topic} › ${l.title}\n${l.meta ? `*${l.meta}*\n` : ""}\n${l.body}`;
+}
+
+/** Models sometimes fill an optional argument with the text "null"; treat such values as absent. */
+const NULLISH = new Set(["", "null", "none", "undefined", "nil"]);
+export const given = (v: string | undefined | null): string | undefined =>
+	typeof v === "string" && !NULLISH.has(v.trim().toLowerCase()) ? v : undefined;
+
+/**
+ * Ensure the group directory of `<base>/<group>/<name>.md` exists and is a real directory inside
+ * `base` (not a symlink). Topics without a group need nothing.
+ */
+async function ensureGroup(base: string, topic: string): Promise<void> {
+	const slash = topic.indexOf("/");
+	if (slash < 0) return;
+	const dir = path.join(base, topic.slice(0, slash));
+	await fsp.mkdir(dir, { recursive: true });
+	if ((await fsp.realpath(dir)) !== dir) throw new Error(`${dir} is a symlink; refusing to write.`);
+}
+
+/** Refuse to read through a symlinked group directory. */
+function checkGroupForRead(base: string, topic: string): void {
+	const slash = topic.indexOf("/");
+	if (slash < 0) return;
+	const st = lstatQuiet(path.join(base, topic.slice(0, slash)));
+	if (st && !st.isDirectory()) throw new Error(`${path.join(base, topic.slice(0, slash))} is not a directory (symlink?); refusing to use it.`);
+}
+
+/** Remove `<base>/<group>` if a removal left it empty. */
+async function pruneGroup(base: string, topic: string): Promise<void> {
+	const slash = topic.indexOf("/");
+	if (slash >= 0) await fsp.rmdir(path.join(base, topic.slice(0, slash))).catch(() => {});
+}
+
+function checkTopic(name: string): string {
+	const topic = name.trim().toLowerCase();
+	if (!TOPIC_RE.test(topic))
+		throw new Error(`Invalid topic "${name}". Use [a-z0-9][a-z0-9-]{0,47}, optionally <group>/<name> (e.g. git-worktree, project-<slug>, project-<slug>/<area>).`);
+	return topic;
+}
+
+/** Read the note of `topic` under `topics` for rewriting; refuses notes that would lose text. */
+function loadNote(topics: string, topic: string): Note | undefined {
+	checkGroupForRead(topics, topic);
+	const file = path.join(topics, `${topic}.md`);
+	const raw = readRegularFile(file);
+	if (raw === undefined) return undefined;
+	const parsed = parseNoteChecked(raw, topic);
+	if (parsed.problem) throw new Error(`${file} ${parsed.problem}; fix the note by hand before recording.`);
+	return parsed.note;
+}
+
+const emptyNote = (topic: string): Note => ({ topic, description: "", frontExtra: [], intro: "", lessons: [] });
+const titleList = (n: Note) => n.lessons.map((l) => `- ${l.title}`).join("\n") || "(none)";
+
+/** `<dir>/archive`, created inside the lessons folder (never through a symlink). */
+async function archiveDir(dirs: Dirs): Promise<string> {
+	const archive = path.join(dirs.dir, "archive");
+	await fsp.mkdir(archive, { recursive: true });
+	if ((await fsp.realpath(archive)) !== archive) throw new Error(`${archive} is a symlink; refusing to write.`);
+	return archive;
+}
+
+/** Append a deleted lesson to `archive/<topic>.md`, which search, the prompt and the index never read. */
+async function archiveLesson(dirs: Dirs, topic: string, l: Lesson, when: string): Promise<string> {
+	const base = await archiveDir(dirs);
+	await ensureGroup(base, topic);
+	const file = path.join(base, `${topic}.md`);
+	await withLock(file, async () => {
+		const prev = readRegularFile(file) ?? `# ${topic} 보관함\n\n지운 교훈을 보관한다. 검색, 주제 목록과 ${INDEX_FILE}에는 나오지 않는다.\n`;
+		const meta = `${l.meta ? `${l.meta} · ` : ""}지움 ${when}`;
+		await atomicWrite(file, `${prev.trimEnd()}\n\n${lessonText({ ...l, meta })}\n`);
+	});
+	return file;
+}
+
+const sizeWarning = (topic: string, bytes: number) =>
+	bytes > NOTE_WARN_BYTES
+		? `Warning: ${topic}.md is ${bytes} bytes (> ${NOTE_WARN_BYTES}). Merge similar lessons or split the topic (action "move").`
+		: undefined;
+
+function checkTitle(raw: string, name = "title"): string {
+	const title = cleanLine(raw).replace(/^#+\s*/, "");
+	if (!title) throw new Error(`${name} is required.`);
+	if (title.length > MAX_TITLE) throw new Error(`${name} is ${title.length} characters; the limit is ${MAX_TITLE}.`);
+	return title;
+}
+
+function similarError(similar: SimilarLesson[]): string {
+	return [
+		`Not recorded: ${similar.length} similar lesson(s) already exist. If one of them covers this lesson, update it with action "replace" instead: merge the new facts into its body and keep its title, unless the rule itself changed (then give "newTitle"). If they are different lessons, call add again with "force": true.`,
+		...similar.map((s) => show(s.topic, s.lesson)),
+	].join("\n\n");
+}
+
+export async function recordLesson(env: RecordEnv, input: RecordInput): Promise<RecordResult> {
+	const topic = checkTopic(input.topic);
+	const title = checkTitle(input.title);
+	const rawNewTitle = given(input.newTitle);
+	if (rawNewTitle !== undefined && input.action !== "replace") throw new Error('"newTitle" is only for replace.');
+	const newTitle = rawNewTitle === undefined ? undefined : checkTitle(rawNewTitle, "newTitle");
+	const raw = given(input.description);
+	const description = raw === undefined ? undefined : cleanLine(raw) || undefined;
+	if (description && description.length > MAX_DESCRIPTION)
+		throw new Error(`description is ${description.length} characters; the limit is ${MAX_DESCRIPTION}.`);
+	if (input.action === "move") return moveLesson(env, topic, title, given(input.toTopic), description);
+	const body = cleanBody(input.body ?? "");
+	// A replace that only renames keeps the old body.
+	if (input.action === "add" || (input.action === "replace" && (body || !newTitle))) checkBody(body);
+
+	const dirs = await prepareDirs(env.vaultPath, env.dir);
+	const file = path.join(dirs.topics, `${topic}.md`);
+	const result = await withLock(file, async () => {
+		const existing = loadNote(dirs.topics, topic);
+		const exists = existing !== undefined;
+		const note = existing ?? emptyNote(topic);
+		const idx = note.lessons.findIndex((l) => sameTitle(l.title, title));
+		let verb: string;
+		let renamed: string | undefined;
+		let removed: Lesson | undefined;
+		if (input.action === "add") {
+			if (!exists && !description) throw new Error(`Topic "${topic}" is new; "description" is required to create it.`);
+			if (idx >= 0)
+				throw new Error(
+					`A lesson titled "${note.lessons[idx].title}" already exists in "${topic}". Use action "replace" to update it.\n\n${show(topic, note.lessons[idx])}`,
+				);
+			if (!input.force) {
+				const similar = similarLessons(readNotes(dirs.dir), { title, body });
+				if (similar.length) throw new Error(similarError(similar));
+			}
+			note.lessons.push({ title, meta: metaLine(env), body });
+			verb = exists ? "Added" : "Created topic and added";
+		} else {
+			if (!exists) throw new Error(`Topic "${topic}" does not exist.`);
+			if (idx < 0) throw new Error(`No lesson titled "${title}" in "${topic}". Existing titles:\n${titleList(note)}`);
+			if (input.action === "replace") {
+				const old = note.lessons[idx];
+				renamed = newTitle !== undefined && newTitle !== old.title ? newTitle : undefined;
+				const clash = renamed === undefined ? undefined : note.lessons.find((l, i) => i !== idx && sameTitle(l.title, renamed!));
+				if (clash) throw new Error(`A lesson titled "${clash.title}" already exists in "${topic}"; choose another newTitle.\n\n${show(topic, clash)}`);
+				note.lessons[idx] = { title: renamed ?? old.title, meta: replacedMeta(old.meta, env), body: body || old.body };
+				verb = "Replaced";
+			} else {
+				[removed] = note.lessons.splice(idx, 1);
+				verb = "Deleted";
+			}
+		}
+		if (description && input.action !== "delete") note.description = description;
+		const content = serializeNote(note);
+		// Archive first: if the note write then fails, the lesson exists twice instead of nowhere.
+		const archived = removed ? await archiveLesson(dirs, topic, removed, today(env.now ?? new Date())) : undefined;
+		await writeOrRemove(dirs.topics, topic, note, content);
+		return { verb, renamed, bytes: Buffer.byteLength(content), archived };
+	});
+	const indexError = await reindexQuietly(dirs);
+	const warning = sizeWarning(topic, result.bytes);
+	const archived = result.archived ? ` (archived to ${result.archived})` : "";
+	return {
+		path: file,
+		message: `${result.verb} lesson "${title}"${result.renamed ? ` (now "${result.renamed}")` : ""} in topic "${topic}": ${file}${archived}${warning ? `\n${warning}` : ""}${indexError}`,
+		warning,
+	};
+}
+
+/** Move a lesson to another topic, keeping its meta line. Creates the destination when `description` is given. */
+async function moveLesson(env: RecordEnv, from: string, title: string, toTopic: string | undefined, description?: string): Promise<RecordResult> {
+	if (!toTopic) throw new Error('"toTopic" is required for move.');
+	const to = checkTopic(toTopic);
+	if (to === from) throw new Error(`"${from}" is both the source and the destination.`);
+	const dirs = await prepareDirs(env.vaultPath, env.dir);
+	const src = path.join(dirs.topics, `${from}.md`);
+	const dst = path.join(dirs.topics, `${to}.md`);
+	// Always lock in path order so two opposite moves cannot wait on each other.
+	const [first, second] = [src, dst].sort();
+	const result = await withLock(first, () =>
+		withLock(second, async () => {
+			const source = loadNote(dirs.topics, from);
+			if (!source) throw new Error(`Topic "${from}" does not exist.`);
+			const idx = source.lessons.findIndex((l) => sameTitle(l.title, title));
+			if (idx < 0) throw new Error(`No lesson titled "${title}" in "${from}". Existing titles:\n${titleList(source)}`);
+			const existing = loadNote(dirs.topics, to);
+			if (!existing && !description) throw new Error(`Topic "${to}" is new; "description" is required to create it.`);
+			const dest = existing ?? emptyNote(to);
+			const clash = dest.lessons.find((l) => sameTitle(l.title, title));
+			if (clash) throw new Error(`A lesson titled "${clash.title}" already exists in "${to}". Merge them with replace/delete instead.\n\n${show(to, clash)}`);
+			const [lesson] = source.lessons.splice(idx, 1);
+			dest.lessons.push(lesson);
+			if (description) dest.description = description;
+			// Destination first: a failure in between leaves a duplicate, never a lost lesson.
+			const destText = serializeNote(dest);
+			await ensureGroup(dirs.topics, to);
+			await atomicWrite(dst, destText);
+			await writeOrRemove(dirs.topics, from, source, serializeNote(source));
+			return { bytes: Buffer.byteLength(destText), title: lesson.title };
+		}),
+	);
+	const indexError = await reindexQuietly(dirs);
+	const warning = sizeWarning(to, result.bytes);
+	return {
+		path: dst,
+		message: `Moved lesson "${result.title}" from "${from}" to "${to}": ${dst}${warning ? `\n${warning}` : ""}${indexError}`,
+		warning,
+	};
+}
+
+/** A topic left without lessons (and without hand-written intro) is removed instead of kept empty. */
+async function writeOrRemove(topics: string, topic: string, note: Note, content: string): Promise<void> {
+	const file = path.join(topics, `${topic}.md`);
+	if (note.lessons.length || note.intro) {
+		await ensureGroup(topics, topic);
+		await atomicWrite(file, content);
+	} else {
+		await fsp.rm(file, { force: true });
+		await pruneGroup(topics, topic);
+	}
+}
+
+async function reindexQuietly(dirs: Dirs): Promise<string> {
+	try {
+		await rebuildIndex(dirs);
+		return "";
+	} catch (e) {
+		return `\nThe note was saved, but ${INDEX_FILE} could not be rebuilt: ${e instanceof Error ? e.message : String(e)}`;
+	}
+}
+
+// ---------------------------------------------------------------- rename
+
+export interface Rename {
+	from: string;
+	to: string;
+}
+
+/** `from` → `to` for every topic in the folder (`from` may also be a group name, renaming its subtopics). */
+export function planRename(topics: string[], from: string, to: string): Rename[] {
+	const f = checkTopic(from);
+	const t = checkTopic(to);
+	if (topics.includes(f)) return [{ from: f, to: t }];
+	const members = topics.filter((x) => x.startsWith(`${f}/`));
+	if (!members.length) throw new Error(`Topic or group "${f}" does not exist.`);
+	if (t.includes("/")) throw new Error(`"${f}" is a group; rename it to a group name, not "${t}".`);
+	return members.map((x) => ({ from: x, to: `${t}/${x.slice(f.length + 1)}` }));
+}
+
+/**
+ * Gather `<prefix>` and `<prefix>-<area>` into the group `<group>`: `<prefix>` → `<group>/<main>`,
+ * `<prefix>-<area>` → `<group>/<area>`. Topics already in a group are left alone.
+ */
+export function planGroup(topics: string[], prefix: string, group: string, main = "general"): Rename[] {
+	const p = checkTopic(prefix);
+	const g = checkTopic(group);
+	if (p.includes("/") || g.includes("/")) throw new Error("prefix and group must be single names.");
+	const out: Rename[] = [];
+	for (const x of topics) {
+		if (x.includes("/")) continue;
+		if (x === p) out.push({ from: x, to: `${g}/${main}` });
+		else if (x.startsWith(`${p}-`)) out.push({ from: x, to: `${g}/${x.slice(p.length + 1)}` });
+	}
+	if (!out.length) throw new Error(`No topic named "${p}" or "${p}-*".`);
+	return out.map((r) => ({ ...r, to: checkTopic(r.to) }));
+}
+
+/** Every legacy `proj-*` topic (or group) → `project-*`. */
+export function planPrefixMigration(topics: string[]): Rename[] {
+	const out: Rename[] = [];
+	for (const x of topics) {
+		const [head, ...rest] = x.split("/");
+		if (!head.startsWith(LEGACY_PROJECT_PREFIX)) continue;
+		const newHead = PROJECT_PREFIX + head.slice(LEGACY_PROJECT_PREFIX.length);
+		if (!SEGMENT_RE.test(newHead)) throw new Error(`"${head}" would become "${newHead}", which is longer than 48 characters; rename it by hand first.`);
+		out.push({ from: x, to: [newHead, ...rest].join("/") });
+	}
+	return out;
+}
+
+/** Topic names present in `<dir>/topics` (group members as `<group>/<name>`). */
+export function listTopics(dir: string): string[] {
+	const topicsDir = topicsDirOf(dir);
+	return topicsDir ? topicFiles(topicsDir).map((f) => f.slice(0, -3)) : [];
+}
+
+/**
+ * Apply renames. Every target is checked first (valid, not existing, not duplicated), so nothing
+ * changes when one would collide. Each note is rewritten under its new name (the H1 follows) before
+ * the old file is removed; its archive file follows when the new archive name is free.
+ */
+export async function renameTopics(dirs: Dirs, plan: Rename[]): Promise<string[]> {
+	if (!plan.length) return [];
+	const existing = new Set(listTopics(dirs.dir));
+	const targets = new Set<string>();
+	for (const r of plan) {
+		if (!existing.has(r.from)) throw new Error(`Topic "${r.from}" does not exist.`);
+		if (r.from === r.to) throw new Error(`"${r.from}" would be renamed to itself.`);
+		if (existing.has(r.to) || targets.has(r.to))
+			throw new Error(`Topic "${r.to}" already exists; nothing was renamed.`);
+		targets.add(r.to);
+	}
+	// Refuse notes that cannot be rewritten safely before touching anything.
+	for (const r of plan) loadNote(dirs.topics, r.from);
+	const done: string[] = [];
+	const archive = path.join(dirs.dir, "archive");
+	for (const r of plan) {
+		const src = path.join(dirs.topics, `${r.from}.md`);
+		const dst = path.join(dirs.topics, `${r.to}.md`);
+		const [first, second] = [src, dst].sort();
+		await withLock(first, () =>
+			withLock(second, async () => {
+				const note = loadNote(dirs.topics, r.from);
+				if (!note) throw new Error(`Topic "${r.from}" disappeared while renaming.`);
+				if (readRegularFile(dst) !== undefined) throw new Error(`Topic "${r.to}" appeared while renaming; stopped after: ${done.join(", ") || "nothing"}.`);
+				await ensureGroup(dirs.topics, r.to);
+				await atomicWrite(dst, serializeNote({ ...note, topic: r.to }));
+				await fsp.rm(src, { force: true });
+				await pruneGroup(dirs.topics, r.from);
+			}),
+		);
+		let note = `${r.from} → ${r.to}`;
+		const oldArchive = path.join(archive, `${r.from}.md`);
+		if (lstatQuiet(oldArchive)?.isFile()) {
+			const newArchive = path.join(archive, `${r.to}.md`);
+			await ensureGroup(archive, r.to);
+			await withLock(newArchive, async () => {
+				const target = readRegularFile(newArchive);
+				if (target === undefined) await fsp.rename(oldArchive, newArchive);
+				else {
+					// The archive only grows: append the old file's lessons to the existing one.
+					const old = readRegularFile(oldArchive) ?? "";
+					const at = old.search(/^## /m);
+					if (at >= 0) await atomicWrite(newArchive, `${target.trimEnd()}\n\n${old.slice(at).trimEnd()}\n`);
+					await fsp.rm(oldArchive, { force: true });
+				}
+			});
+			await pruneGroup(archive, r.from);
+		}
+		done.push(note);
+	}
+	await rebuildIndex(dirs);
+	return done;
+}
+
+// ---------------------------------------------------------------- AUTOLEARN.md
+
+/** The generated table of contents. A distinct name keeps it apart from hand-written notes in the vault. */
+export const INDEX_FILE = "AUTOLEARN.md";
+/** Name of the table of contents before 0.7.0. */
+export const LEGACY_INDEX_FILE = "INDEX.md";
+const INDEX_HEADER = ["# 교훈 목차", "", "pi-autolearn이 다시 만드는 파일이다. 직접 고치지 않는다.", ""];
+export const INDEX_RECENT = 15;
+
+/** Heading text usable in an Obsidian heading link: these characters cannot appear in the link. */
+const headingRef = (title: string) =>
+	title
+		.replace(/[#^|[\]\\]/g, " ")
+		.replace(/\s+/g, " ")
+		.trim()
+		// Encode only what would end or break a Markdown link destination, as Obsidian does.
+		.replace(/[ %()<>]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`);
+const cell = (s: string) => cleanLine(s).replace(/\|/g, "\\|");
+
+/**
+ * A short, navigable table of contents. It lists topics (not lesson titles), so its size grows
+ * with the number of topics: totals, the most recently updated lessons, then common and project
+ * topics as tables sorted by name, so related topics (`herdr`, `herdr-cli`, …) sit together.
+ */
+export function renderIndex(notes: Note[]): string {
+	const out = [...INDEX_HEADER];
+	if (!notes.length) return [...out, "아직 기록된 교훈이 없다.", ""].join("\n");
+	const lessons = notes.flatMap((n) => n.lessons.map((l, i) => ({ topic: n.topic, l, i, date: lessonDate(l.meta) })));
+	const newest = (n: Note) => n.lessons.map((l) => lessonDate(l.meta)).sort().at(-1) ?? "";
+	out.push(`주제 ${notes.length}개 · 교훈 ${lessons.length}개 · 마지막 기록 ${lessons.map((x) => x.date).sort().at(-1) || "-"}`, "");
+	const recent = lessons
+		.filter((x) => x.date)
+		.sort((a, b) => b.date.localeCompare(a.date) || b.i - a.i || a.topic.localeCompare(b.topic))
+		.slice(0, INDEX_RECENT);
+	if (recent.length) {
+		out.push("## 최근 기록", "");
+		for (const x of recent) out.push(`- ${x.date} [${x.topic}](topics/${x.topic}.md) › [${cell(x.l.title)}](topics/${x.topic}.md#${headingRef(x.l.title)})`);
+		out.push("");
+	}
+	const table = (name: string, group: Note[]) => {
+		if (!group.length) return;
+		out.push(`## ${name} (${group.length})`, "", "| 주제 | 교훈 | 최근 | 설명 |", "| --- | ---: | --- | --- |");
+		for (const n of [...group].sort((a, b) => a.topic.localeCompare(b.topic)))
+			out.push(`| [${n.topic}](topics/${n.topic}.md) | ${n.lessons.length} | ${newest(n) || "-"} | ${cell(n.description)} |`);
+		out.push("");
+	};
+	table("공통 주제", notes.filter((n) => !isProjectTopic(n.topic)));
+	table("프로젝트 주제", notes.filter((n) => isProjectTopic(n.topic)));
+	out.push("지운 교훈은 `archive/`에 남는다.", "");
+	return out.join("\n");
+}
+
+export interface IndexResult {
+	file: string;
+	/** False when the index already had this content and was left untouched. */
+	written: boolean;
+	/** Generated files removed: the pre-0.7.0 `INDEX.md` and sync conflict copies of the index. */
+	removed: string[];
+}
+
+/**
+ * Bring `<dir>/AUTOLEARN.md` up to date with the notes in `topics/`. It is written only when its
+ * content changes, so hosts that share the vault do not rewrite each other's index for nothing.
+ * Then the generated pre-0.7.0 `INDEX.md` and sync conflict copies of the index are removed.
+ */
+export async function updateIndex(dirs: Dirs): Promise<IndexResult> {
+	const file = path.join(dirs.dir, INDEX_FILE);
+	const written = await withLock(file, async () => {
+		const content = renderIndex(readNotes(dirs.dir));
+		let current: string | undefined;
+		try {
+			current = readRegularFile(file);
+		} catch {
+			current = undefined; // atomicWrite refuses a symlink and reports it
+		}
+		if (current === content) return false;
+		await atomicWrite(file, content);
+		return true;
+	});
+	const removed: string[] = [];
+	for (const name of [LEGACY_INDEX_FILE, ...indexConflictNames(dirs.dir)])
+		if (await removeGenerated(path.join(dirs.dir, name))) removed.push(name);
+	return { file, written, removed };
+}
+
+/** Regenerate `<dir>/AUTOLEARN.md` (see updateIndex) and return its path. */
+export async function rebuildIndex(dirs: Dirs): Promise<string> {
+	return (await updateIndex(dirs)).file;
+}
+
+/** Syncthing names a conflict copy `<name>.sync-conflict-<YYYYMMDD>-<HHMMSS>-<device ID prefix>.<ext>`. */
+const CONFLICT_RE = /^(.+)\.sync-conflict-(\d{8})-(\d{6})-([A-Z0-9]{7})\.md$/;
+
+/** Conflict copies of the index in `dir`, including those of the pre-0.7.0 `INDEX.md`. */
+function indexConflictNames(dir: string): string[] {
+	try {
+		return fs.readdirSync(dir).filter((n) => {
+			const m = CONFLICT_RE.exec(n);
+			return !!m && (m[1] === INDEX_FILE.slice(0, -3) || m[1] === LEGACY_INDEX_FILE.slice(0, -3));
+		});
+	} catch {
+		return [];
+	}
+}
+
+/**
+ * Remove `file` only if this extension generated it (it starts with the generated header). A
+ * hand-written file, a symlink or a hard link is left alone. Returns whether it was removed.
+ */
+async function removeGenerated(file: string): Promise<boolean> {
+	return withLock(file, async () => {
+		let text: string | undefined;
+		try {
+			text = readRegularFile(file);
+		} catch {
+			return false;
+		}
+		if (!text?.startsWith(INDEX_HEADER.join("\n"))) return false;
+		await fsp.rm(file, { force: true });
+		return true;
+	});
+}
+
+/**
+ * A cheap fingerprint of the notes in `topics/` (names, sizes and mtimes). It changes whenever a
+ * note arrives from another host, even when the sync tool keeps the sender's older mtime.
+ */
+export function notesSignature(dir: string): string {
+	const topicsDir = topicsDirOf(dir);
+	if (!topicsDir) return "";
+	return topicFiles(topicsDir)
+		.map((f) => {
+			const st = lstatQuiet(path.join(topicsDir, f));
+			return `${f}:${st?.size ?? -1}:${st?.mtimeMs ?? -1}`;
+		})
+		.join("\n");
+}
+
+// ---------------------------------------------------------------- sync conflict copies of notes
+
+export interface ConflictCopy {
+	/** Path relative to the lessons folder, e.g. `topics/pi.sync-conflict-20261127-120144-ABCDEFG.md`. */
+	file: string;
+	/** The note it is a copy of, relative to the lessons folder. */
+	original: string;
+	/** Short ID of the device whose version lost. */
+	device: string;
+	/** `YYYY-MM-DD HH:MM:SS` from the file name. */
+	when: string;
+	/** Titles found only in the copy (not in the original). */
+	onlyInCopy: string[];
+	/** Lessons in both whose body differs. */
+	changed: number;
+	/** Set when the copy or the original could not be read. */
+	problem?: string;
+}
+
+/**
+ * Sync conflict copies of notes in `topics/` and `archive/` (and one group level below them). The
+ * lesson tools never read them (their names are not topic names), so a lesson that exists only in a
+ * copy is invisible until someone merges it. Nothing is changed here.
+ */
+export function findConflictCopies(dir: string): ConflictCopy[] {
+	const out: ConflictCopy[] = [];
+	for (const area of ["topics", "archive"]) {
+		const base = path.join(dir, area);
+		if (!lstatQuiet(base)?.isDirectory()) continue;
+		const dirs = [""];
+		try {
+			for (const d of fs.readdirSync(base, { withFileTypes: true })) if (d.isDirectory() && SEGMENT_RE.test(d.name)) dirs.push(d.name);
+		} catch {}
+		for (const sub of dirs) {
+			let names: fs.Dirent[];
+			try {
+				names = fs.readdirSync(path.join(base, sub), { withFileTypes: true });
+			} catch {
+				continue;
+			}
+			for (const d of names) {
+				const m = d.isFile() ? CONFLICT_RE.exec(d.name) : null;
+				if (!m) continue;
+				const rel = (n: string) => [area, sub, n].filter(Boolean).join("/");
+				const [, stem, date, time, device] = m;
+				const c: ConflictCopy = {
+					file: rel(d.name),
+					original: rel(`${stem}.md`),
+					device,
+					when: `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6)} ${time.slice(0, 2)}:${time.slice(2, 4)}:${time.slice(4)}`,
+					onlyInCopy: [],
+					changed: 0,
+				};
+				try {
+					const topic = [sub, stem].filter(Boolean).join("/");
+					const copy = parseNote(readRegularFile(path.join(dir, c.file)) ?? "", topic).lessons;
+					const origText = readRegularFile(path.join(dir, c.original));
+					const orig = origText === undefined ? [] : parseNote(origText, topic).lessons;
+					for (const l of copy) {
+						const same = orig.find((o) => sameTitle(o.title, l.title));
+						if (!same) c.onlyInCopy.push(l.title);
+						else if (same.body.trim() !== l.body.trim()) c.changed++;
+					}
+					if (origText === undefined) c.problem = "original note is missing";
+				} catch (e) {
+					c.problem = e instanceof Error ? e.message : String(e);
+				}
+				out.push(c);
+			}
+		}
+	}
+	return out.sort((a, b) => a.file.localeCompare(b.file));
+}
+
+/** One line per copy, for the record result, the session start notice and `/autolearn status`. */
+export function conflictLines(copies: ConflictCopy[]): string[] {
+	return copies.map((c) => {
+		const parts = [`device ${c.device}`, c.when];
+		if (c.onlyInCopy.length) {
+			const shown = c.onlyInCopy.slice(0, 3).map((t) => `"${t}"`).join(", ");
+			parts.push(`${c.onlyInCopy.length} lesson(s) only in the copy: ${shown}${c.onlyInCopy.length > 3 ? ", …" : ""}`);
+		}
+		if (c.changed) parts.push(`${c.changed} lesson(s) with a different body`);
+		if (!c.onlyInCopy.length && !c.changed && !c.problem) parts.push("nothing that the original lacks");
+		if (c.problem) parts.push(c.problem);
+		return `- ${c.file} (${parts.join("; ")})`;
+	});
+}
+
+/** A warning for the record result, or "" when there are no conflict copies. */
+export function conflictWarning(dir: string): string {
+	const copies = findConflictCopies(dir);
+	if (!copies.length) return "";
+	return `\nWarning: sync conflict copies in the lessons folder. The lesson tools ignore them, so their lessons are not searchable until merged into the original by hand (do not merge without the user):\n${conflictLines(copies).join("\n")}`;
+}
+
+// ---------------------------------------------------------------- similarity
+
+/**
+ * Two lessons are similar when their word score reaches SIMILAR_SCORE, or SIMILAR_WEAK_SCORE with
+ * titles at least SIMILAR_TITLE alike. Measured on two vaults: an add check refused 21 of 22 lessons that a
+ * manual cleanup had merged away, and flagged 8 of 375 and 18 of 747 pairs among the lessons it kept.
+ */
+export const SIMILAR_SCORE = 0.3;
+export const SIMILAR_WEAK_SCORE = 0.22;
+export const SIMILAR_TITLE = 0.3;
+/** Similar lessons an add shows when it refuses. */
+const SIMILAR_SHOWN = 3;
+
+/** Character bigrams of a title with spacing and punctuation removed (works for Korean and English). */
+function bigrams(title: string): Set<string> {
+	const s = title.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+	const out = new Set<string>();
+	for (let i = 0; i < s.length - 1; i++) out.add(s.slice(i, i + 2));
+	return out;
+}
+
+function dice(x: Set<string>, y: Set<string>): number {
+	if (!x.size || !y.size) return 0;
+	let common = 0;
+	for (const g of x) if (y.has(g)) common++;
+	return (2 * common) / (x.size + y.size);
+}
+
+export function titleSimilarity(a: string, b: string): number {
+	return dice(bigrams(a), bigrams(b));
+}
+
+const KO_PARTICLE = /(?:으로|에서|에게|까지|부터|처럼|보다|이나|은|는|이|가|을|를|에|의|로|와|과|도|만)$/;
+
+/**
+ * Words that describe what a lesson is about: Latin words and identifiers of 3+ characters (paths and
+ * dotted names split at `/` and `.`), and Korean words of 2+ syllables without one trailing particle.
+ */
+export function lessonTokens(text: string): Set<string> {
+	const out = new Set<string>();
+	for (const w of text.toLowerCase().match(/[a-z0-9_][a-z0-9_-]{2,}|[가-힣]{2,}/g) ?? [])
+		out.add(w.length > 2 && /^[가-힣]/.test(w) ? w.replace(KO_PARTICLE, "") : w);
+	return out;
+}
+
+/**
+ * Compares lessons by the words they share, each weighted by how rare it is among `lessons` (squared
+ * idf, cosine of the two word sets), plus the bigram Dice coefficient of their titles.
+ */
+export class SimilarityModel {
+	private readonly weights = new Map<string, number>();
+	private readonly tokens: Set<string>[];
+	private readonly norms: number[];
+	private readonly titles: Set<string>[];
+
+	constructor(lessons: { title: string; body: string }[]) {
+		this.tokens = lessons.map((l) => lessonTokens(`${l.title}\n${l.body}`));
+		const df = new Map<string, number>();
+		for (const set of this.tokens) for (const t of set) df.set(t, (df.get(t) ?? 0) + 1);
+		const n = lessons.length;
+		for (const [t, d] of df) this.weights.set(t, (Math.log((n + 1) / (d + 1)) + 1) ** 2);
+		this.norms = this.tokens.map((set) => {
+			let sum = 0;
+			for (const t of set) sum += this.weights.get(t)!;
+			return Math.sqrt(sum);
+		});
+		this.titles = lessons.map((l) => bigrams(l.title));
+	}
+
+	/** Word score of lessons `i` and `j`, from 0 (nothing shared) to 1. */
+	score(i: number, j: number): number {
+		const [small, large] = this.tokens[i].size <= this.tokens[j].size ? [this.tokens[i], this.tokens[j]] : [this.tokens[j], this.tokens[i]];
+		let dot = 0;
+		for (const t of small) if (large.has(t)) dot += this.weights.get(t)!;
+		const norm = this.norms[i] * this.norms[j];
+		return norm ? dot / norm : 0;
+	}
+
+	/** The word score when lessons `i` and `j` are similar, otherwise undefined. */
+	similar(i: number, j: number): number | undefined {
+		const s = this.score(i, j);
+		if (s >= SIMILAR_SCORE) return s;
+		if (s >= SIMILAR_WEAK_SCORE && dice(this.titles[i], this.titles[j]) >= SIMILAR_TITLE) return s;
+		return undefined;
+	}
+}
+
+export interface SimilarLesson {
+	topic: string;
+	lesson: Lesson;
+	score: number;
+}
+
+/** Lessons in `notes` similar to a new lesson, most similar first. */
+export function similarLessons(notes: Note[], draft: { title: string; body: string }, limit = SIMILAR_SHOWN): SimilarLesson[] {
+	const all = notes.flatMap((n) => n.lessons.map((lesson) => ({ topic: n.topic, lesson })));
+	const model = new SimilarityModel([...all.map((x) => x.lesson), draft]);
+	const out: SimilarLesson[] = [];
+	all.forEach((x, i) => {
+		const score = model.similar(i, all.length);
+		if (score !== undefined) out.push({ ...x, score });
+	});
+	return out.sort((p, q) => q.score - p.score).slice(0, limit);
+}
+
+// ---------------------------------------------------------------- tidy
+
+export const TIDY_INTERVAL_MS = 24 * 60 * 60 * 1000;
+export const TIDY_SMALL_COUNT = 2;
+export const TIDY_SMALL_AGE_DAYS = 14;
+const TIDY_MAX_PAIRS = 12;
+
+type Ref = { topic: string; title: string };
+
+export type Finding =
+	| { kind: "big"; topic: string; bytes: number; count: number }
+	/** `rev` changes when either lesson changes, so a reviewed pair is checked again after an edit. */
+	| { kind: "similar"; a: Ref; b: Ref; score: number; rev: string }
+	| { kind: "small"; topic: string; count: number; newest: string };
+
+const refKey = (r: Ref) => `${r.topic}›${r.title}`;
+
+/** Short hash of two lessons' text, independent of their order. */
+function pairRev(a: { topic: string; lesson: Lesson }, b: { topic: string; lesson: Lesson }): string {
+	const text = [a, b]
+		.map((x) => `${refKey({ topic: x.topic, title: x.lesson.title })}\n${x.lesson.body}`)
+		.sort()
+		.join("\n\0\n");
+	return createHash("sha1").update(text).digest("hex").slice(0, 8);
+}
+
+const daysBetween = (from: string, now: Date) => (now.getTime() - new Date(`${from}T00:00:00`).getTime()) / 86_400_000;
+
+/**
+ * Find what the automatic tidy turn should look at: notes over the size limit, pairs of similar
+ * lessons (likely duplicates or old versions), and small cross-project topics that stopped growing.
+ */
+export function auditLessons(notes: Note[], now = new Date()): Finding[] {
+	const out: Finding[] = [];
+	for (const n of notes) {
+		const bytes = Buffer.byteLength(serializeNote(n));
+		if (bytes > NOTE_WARN_BYTES) out.push({ kind: "big", topic: n.topic, bytes, count: n.lessons.length });
+	}
+	const all = notes.flatMap((n) => n.lessons.map((lesson) => ({ topic: n.topic, lesson })));
+	const model = new SimilarityModel(all.map((x) => x.lesson));
+	const pairs: { i: number; j: number; score: number }[] = [];
+	for (let i = 0; i < all.length; i++)
+		for (let j = i + 1; j < all.length; j++) {
+			const score = model.similar(i, j);
+			if (score !== undefined) pairs.push({ i, j, score });
+		}
+	for (const { i, j, score } of pairs.sort((p, q) => q.score - p.score).slice(0, TIDY_MAX_PAIRS)) {
+		const [a, b] = [all[i], all[j]];
+		out.push({ kind: "similar", a: { topic: a.topic, title: a.lesson.title }, b: { topic: b.topic, title: b.lesson.title }, score, rev: pairRev(a, b) });
+	}
+	for (const n of notes) {
+		if (isProjectTopic(n.topic) || n.lessons.length > TIDY_SMALL_COUNT) continue;
+		const newest = n.lessons.map((l) => lessonDate(l.meta)).sort().at(-1) ?? "";
+		if (!newest || daysBetween(newest, now) >= TIDY_SMALL_AGE_DAYS) out.push({ kind: "small", topic: n.topic, count: n.lessons.length, newest });
+	}
+	return out;
+}
+
+export function findingLine(f: Finding): string {
+	if (f.kind === "big") return `- big: \`${f.topic}\` is ${Math.round(f.bytes / 1024)}KB with ${f.count} lessons (limit ${NOTE_WARN_BYTES / 1024}KB)`;
+	if (f.kind === "small") return `- small: \`${f.topic}\` has ${f.count} lesson(s), last recorded ${f.newest || "unknown"}`;
+	return `- similar (${f.score.toFixed(2)}): \`${f.a.topic}\` › ${f.a.title}  ⇄  \`${f.b.topic}\` › ${f.b.title}`;
+}
+
+export interface TidyState {
+	last: string;
+	host: string;
+	/** Keys of the findings shown in the last run; they do not start another run on their own. */
+	reviewed: string[];
+}
+
+export function findingKey(f: Finding): string {
+	if (f.kind === "similar") return `similar:${[refKey(f.a), refKey(f.b)].sort().join("|")}#${f.rev}`;
+	return f.kind === "big" ? `big:${f.topic}` : `small:${f.topic}:${f.count}`;
+}
+
+/** Findings that justify a run: notes still over the limit, plus anything not reviewed last time. */
+export function pendingFindings(findings: Finding[], state: TidyState | undefined): Finding[] {
+	const reviewed = new Set(state?.reviewed ?? []);
+	return findings.filter((f) => f.kind === "big" || !reviewed.has(findingKey(f)));
+}
+
+const tidyFile = (dir: string) => path.join(dir, ".autolearn-tidy.json");
+
+/** Last tidy run for this lessons folder. Shared by every host that syncs the vault. */
+export function readTidyState(dir: string): TidyState | undefined {
+	try {
+		const raw = JSON.parse(readRegularFile(tidyFile(dir)) ?? "null");
+		if (!isObj(raw) || typeof raw.last !== "string") return undefined;
+		const reviewed = Array.isArray(raw.reviewed) ? raw.reviewed.filter((k): k is string => typeof k === "string") : [];
+		return { last: raw.last, host: String(raw.host ?? ""), reviewed };
+	} catch {
+		return undefined;
+	}
+}
+
+export function tidyDue(state: TidyState | undefined, now = new Date()): boolean {
+	const last = state ? Date.parse(state.last) : Number.NaN;
+	return !Number.isFinite(last) || now.getTime() - last >= TIDY_INTERVAL_MS;
+}
+
+/**
+ * Record that a tidy run starts now, before it runs, so other sessions and hosts skip this interval.
+ * `findings` are the current findings; they count as reviewed from now on.
+ */
+export async function claimTidy(dirs: Dirs, host: string, findings: Finding[], now = new Date()): Promise<void> {
+	const file = tidyFile(dirs.dir);
+	const state: TidyState = { last: now.toISOString(), host, reviewed: findings.map(findingKey).sort() };
+	await withLock(file, async () => atomicWrite(file, `${JSON.stringify(state, null, 1)}\n`));
+}
+
+// ---------------------------------------------------------------- search
+
+export function truncateBytes(s: string, max: number, marker = "\n… (8KB에서 잘림)"): string {
+	const buf = Buffer.from(s, "utf8");
+	if (buf.length <= max) return s;
+	let cut = Math.max(0, max - Buffer.byteLength(marker));
+	while (cut > 0 && (buf[cut] & 0xc0) === 0x80) cut--;
+	return buf.subarray(0, cut).toString("utf8") + marker;
+}
+
+/**
+ * Descriptions come from hand-editable notes: keep them on one line and out of the prompt's XML tags.
+ * A description longer than `cap` characters is shortened with `…`; `cap` 0 leaves it out.
+ */
+export function topicLine(t: TopicInfo, cap = MAX_DESCRIPTION): string {
+	const d = cleanLine(t.description).replace(/[<>]/g, "").slice(0, MAX_DESCRIPTION);
+	const shown = d.length > cap ? (cap ? `${d.slice(0, cap).trimEnd()}…` : "") : d;
+	return `- ${t.topic} (${t.count})${shown ? ` — ${shown}` : ""}`;
+}
+
+export function searchLessons(dir: string, q: { query: string; topic?: string; limit?: number }): string {
+	const topic = q.topic?.trim().toLowerCase() || undefined;
+	const limit = Math.min(SEARCH_MAX_LIMIT, Math.max(1, Math.floor(q.limit ?? SEARCH_DEFAULT_LIMIT)));
+	const terms = [...new Set(q.query.toLowerCase().split(/\s+/).filter(Boolean))];
+	const notes = readNotes(dir, topic);
+	if (!terms.length && topic) {
+		// An empty query with a topic lists that topic's titles (for merging or splitting a large note).
+		if (!notes.length) return `주제 "${topic}"가 없습니다.`;
+		const blocks = notes.map((n) => {
+			const lines = n.lessons.map((l) => `- ${l.title} (${lessonDate(l.meta) || "날짜 없음"})`);
+			return `${n.topic} (${n.lessons.length}) — ${n.description}\n${lines.join("\n") || "(교훈 없음)"}`;
+		});
+		return truncateBytes(blocks.join("\n\n"), 2 * SEARCH_MAX_BYTES, "\n… (16KB에서 잘림)");
+	}
+	// Lessons with every word come first. Lessons with only some of them follow, so a search worded
+	// differently from an existing lesson still shows it; more and rarer matched words rank higher.
+	const found: { topic: string; l: Lesson; matched: string[]; inTitle: number }[] = [];
+	let lessons = 0;
+	for (const n of notes) {
+		const head = `${n.topic}\n${n.description}`.toLowerCase();
+		for (const l of n.lessons) {
+			lessons++;
+			const hay = `${head}\n${l.title}\n${l.meta}\n${l.body}`.toLowerCase();
+			const matched = terms.filter((t) => hay.includes(t));
+			if (!matched.length) continue;
+			const title = l.title.toLowerCase();
+			found.push({ topic: n.topic, l, matched, inTitle: matched.filter((t) => title.includes(t)).length });
+		}
+	}
+	const df = new Map<string, number>();
+	for (const f of found) for (const t of f.matched) df.set(t, (df.get(t) ?? 0) + 1);
+	const weight = (t: string) => Math.log((lessons + 1) / ((df.get(t) ?? 0) + 1)) + 1;
+	const ranked = found
+		.map((f, order) => ({ ...f, order, full: f.matched.length === terms.length, score: f.matched.reduce((s, t) => s + weight(t), 0) }))
+		.sort((x, y) => Number(y.full) - Number(x.full) || y.score - x.score || y.inTitle - x.inTitle || x.order - y.order);
+	const shown = ranked.slice(0, limit);
+	const hits = shown.map((f, i) => `${!f.full && (i === 0 || shown[i - 1].full) ? "--- 일부 단어만 일치 ---\n\n" : ""}${show(f.topic, f.l)}`);
+	const full = ranked.filter((f) => f.full).length;
+	if (!hits.length) {
+		const list = readNotes(dir).map((n) => topicLine({ topic: n.topic, description: n.description, count: n.lessons.length, bytes: 0 }));
+		return truncateBytes(
+			`일치하는 교훈이 없습니다${topic ? ` (topic: ${topic})` : ""}. 주제 목록:\n${list.join("\n") || "(주제 없음)"}`,
+			SEARCH_MAX_BYTES,
+		);
+	}
+	const header =
+		full === ranked.length
+			? `${full}개 중 ${hits.length}개 표시`
+			: `모든 단어 일치 ${full}개, 일부 일치 ${ranked.length - full}개 중 ${hits.length}개 표시`;
+	return truncateBytes(`${header}\n\n${hits.join("\n\n")}`, SEARCH_MAX_BYTES);
+}
+
+// ---------------------------------------------------------------- prompt block
+
+/** The project's own topics: `<p>`, its group `<p>/*` and flat `<p>-*` subtopics, sorted by name. */
+export function ownTopics(topics: TopicInfo[], projectTopic: string): TopicInfo[] {
+	return topics
+		.filter((t) => t.topic === projectTopic || t.topic.startsWith(`${projectTopic}/`) || t.topic.startsWith(`${projectTopic}-`))
+		.sort((x, y) => x.topic.localeCompare(y.topic));
+}
+
+function projectGuide(p: string, own: TopicInfo[]): string {
+	const base =
+		"- 주제 이름은 영어 소문자·숫자·하이픈으로 짓는다. 여러 프로젝트가 쓰는 도구·서비스의 교훈은 공통 주제 가운데 맞는 주제에 기록하고, 맞는 주제가 없을 때만 `git-worktree`처럼 새로 짓는다.";
+	if (own.some((t) => t.topic !== p))
+		return `${base} 이 프로젝트에만 쓰이면 \`${p}\` 하위 주제 가운데 내용에 맞는 것을 쓰고, 맞는 것이 없으면 \`${p}/<영역>\`을 새로 만든다.`;
+	return `${base} 이 프로젝트에만 쓰이면 \`${p}\`을 쓰고, 이 주제가 커지면 \`${p}/<영역>\` 하위 주제로 나눈다.`;
+}
+
+const OWN_HEADER = "이 프로젝트의 주제:";
+const COMMON_HEADER = "공통 주제:";
+const OTHERS_HEADER = "다른 프로젝트의 주제:";
+/** A description cut shorter than this says little; such lines show only the name and count. */
+const PROMPT_MIN_DESCRIPTION = 12;
+
+/** `header`, then as many `lines` as keep the text within `max` characters, then `… 외 N개 주제`. */
+function appendSection(text: string, header: string, lines: string[], max: number): string {
+	if (!lines.length) return text;
+	let out = `${text}\n${header}`;
+	for (let i = 0; i < lines.length; i++) {
+		const remaining = lines.length - i - 1;
+		const more = remaining ? `\n- … 외 ${remaining}개 주제` : "";
+		if (`${out}\n${lines[i]}${more}`.length > max) return `${out}\n- … 외 ${lines.length - i}개 주제`;
+		out += `\n${lines[i]}`;
+	}
+	return out;
+}
+
+/** Room that a section reduced to its header and `… 외 N개 주제` takes. */
+const sectionTail = (count: number, header: string) => (count ? `\n${header}\n- … 외 ${count}개 주제`.length : 0);
+
+/**
+ * The prompt block: guidance, then this project's topics, every cross-project topic (descriptions are
+ * shortened before any is left out, so a small shared topic is never hidden), and the topics of other
+ * projects, most lessons first and described no longer than the shared ones, in the space left.
+ */
+export function buildPromptBlock(a: {
+	vault: string;
+	dir: string;
+	topics: TopicInfo[];
+	projectTopic: string;
+	max?: number;
+}): string {
+	const own = ownTopics(a.topics, a.projectTopic);
+	const rest = a.topics.filter((t) => !own.includes(t));
+	const common = rest.filter((t) => !isProjectTopic(t.topic)).sort((x, y) => x.topic.localeCompare(y.topic));
+	const others = rest.filter((t) => isProjectTopic(t.topic)).sort((x, y) => y.count - x.count || x.topic.localeCompare(y.topic));
+	const max = a.max ?? PROMPT_MAX_CHARS;
+	const head = [
+		`교훈 노트 폴더: ${a.dir} (vault: ${a.vault})`,
+		"- 관련 작업을 시작하기 전에 `lesson_search`로 기존 교훈을 찾는다.",
+		"- 다시 쓸 만한 교훈(쉽게 알 수 없는 해결법, 프로젝트 관례, 사용자 선호)을 알게 되면 묻지 말고 바로 `lesson_record`로 기록한다.",
+		"- 비슷한 교훈이 이미 있으면 새로 만들지 말고 `replace`로 고친다. 규칙이 바뀌었으면 `newTitle`로 제목도 고친다.",
+		"- 제목과 본문은 한국어로 쓰고, 무엇을 언제 왜 해야 하는지 드러나게 쓴다. 진행 상황, 할 일, 비밀 값, 한 번만 쓰이는 사실은 기록하지 않는다.",
+		projectGuide(a.projectTopic, own),
+		"",
+	].join("\n");
+	if (!a.topics.length) return `${head}\n(아직 주제가 없음)`.slice(0, max);
+	const othersTail = sectionTail(others.length, OTHERS_HEADER);
+	let text = appendSection(head, OWN_HEADER, own.map((t) => topicLine(t)), max - sectionTail(common.length, COMMON_HEADER) - othersTail);
+	const commonMax = max - othersTail;
+	const fits = (cap: number) => `${text}\n${COMMON_HEADER}\n${common.map((t) => topicLine(t, cap)).join("\n")}`.length <= commonMax;
+	let cap = MAX_DESCRIPTION;
+	if (common.length && !fits(cap)) {
+		// The longest description cut that fits every cross-project topic.
+		let lo = 0;
+		let hi = MAX_DESCRIPTION;
+		while (lo < hi) {
+			const mid = Math.ceil((lo + hi) / 2);
+			if (fits(mid)) lo = mid;
+			else hi = mid - 1;
+		}
+		cap = lo < PROMPT_MIN_DESCRIPTION ? 0 : lo;
+	}
+	const commonLines = common.map((t) => topicLine(t, cap));
+	// When every line fits, add them all: appendSection keeps room for an omission line that is not needed.
+	text = common.length && fits(cap) ? `${text}\n${COMMON_HEADER}\n${commonLines.join("\n")}` : appendSection(text, COMMON_HEADER, commonLines, commonMax);
+	// Other projects' topics never get longer descriptions than the cross-project ones.
+	text = appendSection(text, OTHERS_HEADER, others.map((t) => topicLine(t, cap)), max);
+	return text.slice(0, max);
+}
