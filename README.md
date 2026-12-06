@@ -17,6 +17,7 @@ pi-autolearn은 에이전트가 작업 중에 알게 된 교훈을 Obsidian vaul
 - `autoContinue`를 켜면, 도구 호출이 `minToolCalls` 이상인 실행이 끝날 때 교훈을 정리하는 캡처 턴을 한 번 실행합니다. 캡처 턴에서는 두 교훈 도구만 쓸 수 있습니다.
 - 압축하는 확장(handoff.ts, pi-team 등)이 `compaction:gate` 신호를 보내면, 압축하기 직전에 캡처 턴을 한 번 실행해 곧 요약될 구간의 교훈을 기록합니다(`compactCapture`, 기본값 켜짐). 직전 캡처 뒤에 도구 호출이 `compactMinToolCalls`(기본 10) 이상 있을 때만 실행하고, 작업 도중이면 캡처가 끝난 뒤 원래 작업을 이어 갑니다. 신호 형식은 [명세의 12절](docs/LESSONS.md#12-압축-직전-캡처)에 있습니다.
 - 교훈을 줄이는 일은 사람의 승인 없이 자동으로 합니다(`autoTidy`, 기본값 켜짐). 확장은 24KB를 넘는 노트, 내용이 비슷한 교훈 쌍, 오래 자라지 않은 작은 공통 주제를 찾습니다. 찾은 항목이 있으면 실행이 끝날 때 정리 턴을 한 번 실행하고, 에이전트가 두 교훈 도구로 합치거나 나누거나 옮깁니다. 같은 교훈 폴더에서는 모든 세션과 호스트를 합쳐 하루에 한 번까지만 실행하고, 지난번에 검토한 항목만 남았으면 실행하지 않습니다. 검토한 쌍이라도 둘 중 한 교훈이 바뀌면 다시 검사합니다. 자세한 기준은 [명세의 11절](docs/LESSONS.md#11-자동-정리)에 있습니다.
+- 정리를 작업 세션에 끼워 넣지 않으려면 예약 정리(`/autolearn schedule`)를 씁니다. 교훈 폴더마다 담당 기기 한 대를 정하면, 그 기기가 정한 시각에 systemd 사용자 타이머나 launchd로 정리만 하는 pi를 따로 띄워 정리하고 종료합니다. 모델, 사고 수준, 깊이, 시간 제한을 고를 수 있고, 사람이 작업 중이면 미룹니다. 다른 기기는 정리 턴을 실행하지 않고, 세션을 시작할 때 지난 정리 결과를 한 줄로 알려 줍니다.
 
 UI가 없는 실행(print 모드, 서브에이전트)에서는 vault를 묻지 않습니다. 따라서 `projects`나 `rules`로 vault가 이미 정해진 프로젝트에서만 교훈 기능이 켜집니다.
 
@@ -51,7 +52,7 @@ vault는 Obsidian 설정 파일(macOS: `~/Library/Application Support/obsidian/o
 ## 명령
 
 ```
-/autolearn [status|on|off|auto on|auto off|min <n>|compact [on|off|min <n>]|capture|vault [<name>|none|ask]|default [<name>|none]|reindex|tidy [on|off]|topic [<name>|default]|rename <from> <to>|group <prefix> <group> [<main>]|migrate-prefix]
+/autolearn [status|on|off|auto on|auto off|min <n>|compact [on|off|min <n>]|capture|vault [<name>|none|ask]|default [<name>|none]|reindex|tidy [on|off]|schedule [status|set <key>=<value>…|owner <host>|run|log|install|off]|topic [<name>|default]|rename <from> <to>|group <prefix> <group> [<main>]|migrate-prefix]
 ```
 
 - `status`: 프로젝트 루트, vault, 교훈 폴더, 주제 수, 교훈 수를 보여 줍니다. 기능이 꺼져 있으면 꺼진 이유를 보여 줍니다.
@@ -62,13 +63,14 @@ vault는 Obsidian 설정 파일(macOS: `~/Library/Application Support/obsidian/o
 - `default [<name>|none]`: 기본 vault를 보여 주거나 바꿉니다. `none`이면 새 프로젝트마다 묻습니다.
 - `vault <name>`: 현재 프로젝트의 vault를 바꿉니다. `vault none`은 이 프로젝트에서 기록하지 않도록 하고, `vault ask`는 저장된 선택을 지우고 다시 묻습니다. 규칙으로 vault가 정해진 프로젝트에서는 바꿀 수 없습니다.
 - `reindex`: `AUTOLEARN.md`를 다시 만듭니다. 새 목차 형식을 바로 적용할 때 씁니다.
+- `schedule`: 예약 정리를 단계별로 설정합니다(교훈 폴더, 담당 기기, 시각과 요일, 작업 중 미루기, 모델과 사고 수준, 깊이와 시간 제한). `schedule status|set <key>=<value>…|owner <host>|run|log|install|off`로 확인하거나 바꿉니다. 자세한 동작은 [명세의 13절](docs/LESSONS.md#13-예약-정리)에 있습니다.
 - `topic [<name>|default]`: 이 프로젝트의 교훈을 모을 주제(또는 그룹 디렉터리) 이름을 보여 주거나 바꿉니다. 기본값은 `project-<저장소 폴더 이름>`이고, 설정의 `projectTopics`에 저장됩니다.
 - `rename <from> <to>`, `group <prefix> <group> [<main>]`, `migrate-prefix`: 주제 이름을 바꿉니다. 겹치는 이름이 하나라도 있으면 아무것도 바꾸지 않습니다. 자세한 동작은 [명세의 8절](docs/LESSONS.md#8-자동-캡처-턴과-명령)에 있습니다.
 - `tidy`: 정리 턴을 지금 실행합니다. 하루 간격과 지난번 검토 여부를 따지지 않습니다. `tidy on`, `tidy off`는 자동 정리를 켜거나 끕니다.
 
 ## 파일 안전성과 제약
 
-- 확장은 교훈 폴더의 `topics/`·`archive/` 아래 노트(그룹 디렉터리 한 단계 포함), `AUTOLEARN.md`, `.autolearn-tidy.json`만 읽고 씁니다. 예외로, 0.6.0까지의 확장이 만든 `INDEX.md`와 목차의 동기화 충돌 사본(`AUTOLEARN.sync-conflict-*.md`, `INDEX.sync-conflict-*.md`)은 생성 머리말로 시작할 때만 목차를 다시 만들 때 지웁니다. 노트의 충돌 사본은 읽기만 하고 고치지 않습니다. 교훈 폴더 바로 아래에 있는 다른 파일(예: 사람이 관리하는 `lessons/index.md` 같은 목차 노트)은 읽지도 고치지도 않습니다.
+- 확장은 교훈 폴더의 `topics/`·`archive/` 아래 노트(그룹 디렉터리 한 단계 포함), `AUTOLEARN.md`, `.autolearn-tidy.json`만 읽고 씁니다. 예외로, 0.6.0까지의 확장이 만든 `INDEX.md`와 목차의 동기화 충돌 사본(`AUTOLEARN.sync-conflict-*.md`, `INDEX.sync-conflict-*.md`)은 생성 머리말로 시작할 때만 목차를 다시 만들 때 지웁니다. 노트의 충돌 사본은 읽기만 하고 고치지 않습니다. vault 밖에서는 `~/.pi/agent/autolearn.json`과 `autolearn-local.json`을 쓰고, 예약 정리의 담당 기기에서만 타이머 파일(systemd 사용자 유닛이나 LaunchAgent)과 `~/.pi/agent/autolearn/*.log`를 씁니다. 교훈 폴더 바로 아래에 있는 다른 파일(예: 사람이 관리하는 `lessons/index.md` 같은 목차 노트)은 읽지도 고치지도 않습니다.
 - 교훈 폴더가 vault 밖으로 해석되거나, `topics/`가 심볼릭 링크이거나, 노트 파일이 심볼릭 링크·hard link·일반 파일이 아닌 경우에는 기록을 거부하고 검색에서도 제외합니다.
 - 쓰기는 임시 파일에 쓴 뒤 rename하며, 같은 파일에 대한 쓰기는 한 프로세스 안에서만 직렬화합니다. 여러 pi 프로세스가 같은 주제를 동시에 고치면 한쪽 변경이 사라질 수 있습니다.
 - 확인과 쓰기 사이에 다른 프로세스가 디렉터리를 심볼릭 링크로 바꾸는 공격은 막지 않습니다. vault 디렉터리는 사용자가 신뢰하는 위치라고 가정합니다.
@@ -97,6 +99,11 @@ pi -ne -e ./index.ts   # 이 확장만 불러와서 실행
 ```
 
 순수 로직은 `lessons.ts`에 있고, pi와 연결하는 코드는 `index.ts`에 있습니다.
+
+## 0.12.0에서 바뀐 점
+
+- 예약 정리를 추가했습니다. `/autolearn schedule` 마법사로 교훈 폴더마다 담당 기기, 시각, 요일, 모델, 사고 수준, 깊이, 시간 제한을 정합니다. 담당 기기는 다른 기기에서도 `schedule owner <host>`로 지정할 수 있고, 새 담당 기기에서 pi를 열면 타이머를 등록할지 묻습니다.
+- 설정과 실행 기록은 교훈 폴더의 `.autolearn-tidy.json`에 있어 모든 기기가 함께 봅니다. 0.11.0까지의 확장은 이 파일을 통째로 다시 써서 설정을 지우므로, 예약 정리를 켜기 전에 그 vault를 쓰는 모든 기기를 0.12.0 이상으로 올립니다. 이 기기의 최근 프롬프트와 알린 실행 기록은 `~/.pi/agent/autolearn-local.json`에 둡니다.
 
 ## 0.11.0에서 바뀐 점
 

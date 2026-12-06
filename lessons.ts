@@ -60,7 +60,7 @@ export interface Config {
 /** No built-in rules: every rule comes from `autolearn.json`. */
 export const DEFAULT_RULES: Rule[] = [];
 
-type Raw = Record<string, unknown>;
+export type Raw = Record<string, unknown>;
 const isObj = (v: unknown): v is Raw => typeof v === "object" && v !== null && !Array.isArray(v);
 
 export function parseConfig(raw: unknown): Config {
@@ -1417,9 +1417,9 @@ export class SimilarityModel {
 	}
 
 	/** The word score when lessons `i` and `j` are similar, otherwise undefined. */
-	similar(i: number, j: number): number | undefined {
+	similar(i: number, j: number, min = SIMILAR_SCORE): number | undefined {
 		const s = this.score(i, j);
-		if (s >= SIMILAR_SCORE) return s;
+		if (s >= min) return s;
 		if (s >= SIMILAR_WEAK_SCORE && dice(this.titles[i], this.titles[j]) >= SIMILAR_TITLE) return s;
 		return undefined;
 	}
@@ -1475,7 +1475,14 @@ const daysBetween = (from: string, now: Date) => (now.getTime() - new Date(`${fr
  * Find what the automatic tidy turn should look at: notes over the size limit, pairs of similar
  * lessons (likely duplicates or old versions), and small cross-project topics that stopped growing.
  */
-export function auditLessons(notes: Note[], now = new Date()): Finding[] {
+export interface AuditOptions {
+	/** Similar pairs to report, most similar first (default 12). */
+	maxPairs?: number;
+	/** Word score that alone makes a pair similar (default SIMILAR_SCORE). */
+	score?: number;
+}
+
+export function auditLessons(notes: Note[], now = new Date(), opts: AuditOptions = {}): Finding[] {
 	const out: Finding[] = [];
 	for (const n of notes) {
 		const bytes = Buffer.byteLength(serializeNote(n));
@@ -1486,10 +1493,10 @@ export function auditLessons(notes: Note[], now = new Date()): Finding[] {
 	const pairs: { i: number; j: number; score: number }[] = [];
 	for (let i = 0; i < all.length; i++)
 		for (let j = i + 1; j < all.length; j++) {
-			const score = model.similar(i, j);
+			const score = model.similar(i, j, opts.score);
 			if (score !== undefined) pairs.push({ i, j, score });
 		}
-	for (const { i, j, score } of pairs.sort((p, q) => q.score - p.score).slice(0, TIDY_MAX_PAIRS)) {
+	for (const { i, j, score } of pairs.sort((p, q) => q.score - p.score).slice(0, opts.maxPairs ?? TIDY_MAX_PAIRS)) {
 		const [a, b] = [all[i], all[j]];
 		out.push({ kind: "similar", a: { topic: a.topic, title: a.lesson.title }, b: { topic: b.topic, title: b.lesson.title }, score, rev: pairRev(a, b) });
 	}
@@ -1549,9 +1556,65 @@ export function tidyDue(state: TidyState | undefined, now = new Date()): boolean
  * `findings` are the current findings; they count as reviewed from now on.
  */
 export async function claimTidy(dirs: Dirs, host: string, findings: Finding[], now = new Date()): Promise<void> {
+	await updateTidyFile(dirs, (raw) => {
+		raw.last = now.toISOString();
+		raw.host = host;
+		raw.reviewed = findings.map(findingKey).sort();
+	});
+}
+
+/** The whole `.autolearn-tidy.json` (also holds the scheduled tidy settings and run records); `{}` when missing or invalid. */
+export function readTidyFile(dir: string): Raw {
+	try {
+		const raw = JSON.parse(readRegularFile(tidyFile(dir)) ?? "null");
+		return isObj(raw) ? raw : {};
+	} catch {
+		return {};
+	}
+}
+
+/** Read, change and atomically rewrite `.autolearn-tidy.json`, keeping keys `mutate` does not touch. */
+export async function updateTidyFile(dirs: Dirs, mutate: (raw: Raw) => void): Promise<Raw> {
 	const file = tidyFile(dirs.dir);
-	const state: TidyState = { last: now.toISOString(), host, reviewed: findings.map(findingKey).sort() };
-	await withLock(file, async () => atomicWrite(file, `${JSON.stringify(state, null, 1)}\n`));
+	return withLock(file, async () => {
+		const text = readRegularFile(file);
+		let raw: Raw = {};
+		if (text !== undefined) {
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(text);
+			} catch {}
+			// Rewriting an unreadable file would drop the scheduled tidy settings and run records.
+			if (!isObj(parsed)) throw new Error(`${file}을(를) JSON으로 읽을 수 없어 고치지 않았습니다. 손으로 고치거나 지우세요.`);
+			raw = parsed;
+		}
+		mutate(raw);
+		await atomicWrite(file, `${JSON.stringify(raw, null, 1)}\n`);
+		return raw;
+	});
+}
+
+/** Newest modification time (ms) of the topic notes, 0 when there are none. Sync tools keep the writer's mtime. */
+export function newestNoteMtime(dir: string): number {
+	const topicsDir = topicsDirOf(dir);
+	if (!topicsDir) return 0;
+	let newest = 0;
+	for (const f of topicFiles(topicsDir)) {
+		const st = lstatQuiet(path.join(topicsDir, f));
+		if (st?.isFile() && st.mtimeMs > newest) newest = st.mtimeMs;
+	}
+	return newest;
+}
+
+/** Host names in the lessons' meta lines, most lessons first. */
+export function knownHosts(notes: Note[]): string[] {
+	const count = new Map<string, number>();
+	for (const n of notes)
+		for (const l of n.lessons) {
+			const host = l.meta.split("·")[2]?.trim();
+			if (host && lessonDate(l.meta)) count.set(host, (count.get(host) ?? 0) + 1);
+		}
+	return [...count].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([h]) => h);
 }
 
 // ---------------------------------------------------------------- search

@@ -39,6 +39,8 @@ function fakePi() {
 		on: (name: string, h: Handler) => void handlers.set(name, [...(handlers.get(name) ?? []), h]),
 		registerTool: (t: any) => void tools.set(t.name, t),
 		registerCommand: () => {},
+		registerFlag: () => {},
+		getFlag: () => undefined,
 		getActiveTools: () => active,
 		setActiveTools: (names: string[]) => void (active = names),
 		sendMessage: (message: unknown, options: unknown) => void sent.push({ message, options }),

@@ -2,8 +2,11 @@
  * pi-autolearn v2 — records lessons as Markdown notes in an Obsidian vault.
  * Spec: docs/LESSONS.md. Pure logic lives in ./lessons.ts; this file only wires it into pi.
  */
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
@@ -22,7 +25,12 @@ import {
 	type Config,
 	discoverVaults,
 	hostName,
+	isExclusive,
+	knownHosts,
 	loadConfig,
+	newestNoteMtime,
+	readTidyFile,
+	updateTidyFile,
 	matchRule,
 	parseConfig,
 	listTopics,
@@ -50,10 +58,49 @@ import {
 } from "./lessons.ts";
 import { COMPACT_GATE, type CompactGate, isGate } from "./gate.ts";
 import { watchUpdates } from "./updates.ts";
+import {
+	DEFAULT_DEPTH,
+	DEPTH_NAMES,
+	DEPTHS,
+	type Depth,
+	decideRun,
+	HOST_RE,
+	installedTimerFiles,
+	installedTimers,
+	installTimer,
+	timerMarker,
+	MODEL_RE,
+	nextFiring,
+	overdue,
+	OVERDUE_DAYS,
+	parseDays,
+	parseRuns,
+	parseSchedule,
+	parseTime,
+	recentlyActive,
+	type RunRecord,
+	runSummary,
+	type Schedule,
+	scheduleLine,
+	shortTime,
+	slots,
+	THINKING_LEVELS,
+	type TimerSpec,
+	timerCurrent,
+	timerKind,
+	timerName,
+	uninstallTimer,
+	withRun,
+} from "./schedule.ts";
+import { scheduleWizard } from "./wizard.ts";
 
 const TOOLS = ["lesson_search", "lesson_record"];
 const NONE = "이 프로젝트에서는 기록하지 않음";
-const USAGE = "Usage: /autolearn [status|on|off|auto on|auto off|min <n>|compact [on|off|min <n>]|capture|vault [<name>|none|ask]|default [<name>|none]|reindex|tidy [on|off]|topic [<name>|default]|rename <from> <to>|group <prefix> <group> [<main>]|migrate-prefix]";
+const USAGE = "Usage: /autolearn [status|on|off|auto on|auto off|min <n>|compact [on|off|min <n>]|capture|vault [<name>|none|ask]|default [<name>|none]|reindex|tidy [on|off]|schedule [status|set <key>=<value>…|owner <host>|run|log|install|off]|topic [<name>|default]|rename <from> <to>|group <prefix> <group> [<main>]|migrate-prefix]";
+const SCHEDULE_USAGE =
+	"Usage: /autolearn schedule [status|set owner=<host> time=HH:MM days=매일|평일|주말|월,수,금 model=<provider/id> thinking=<level> depth=light|normal|deep defer=on|off max=<minutes>|owner <host>|run|log|install|off]";
+/** The message a scheduled tidy run starts with; the extension turns it into the tidy prompt or ends the run. */
+const TRIGGER = "autolearn:scheduled-tidy";
 /** How often a session re-checks whether the lessons need tidying. */
 const AUDIT_EVERY_MS = 60 * 60 * 1000;
 /** A capture inside a running task resumes the task after this many lesson tool calls, even if it has not answered. */
@@ -85,7 +132,7 @@ Use only \`lesson_search\` and \`lesson_record\` now; other tools are refused un
 
 const RESUME = `Lesson capture finished. Resume the task you paused for the capture: continue from the tool results that came before the capture prompt, as if the capture had not happened. This is not a new user instruction.`;
 
-const tidyPrompt = (findings: Finding[]) => `Automated lesson tidy turn — not a user reply; the user has not responded to your previous turn. Do not treat this prompt as their answer, approval to continue, or acceptance of any pending action.
+const tidyPrompt = (findings: Finding[], stale = false) => `Automated lesson tidy turn — not a user reply; the user has not responded to your previous turn. Do not treat this prompt as their answer, approval to continue, or acceptance of any pending action.
 
 The lessons folder needs maintenance. Findings:
 ${findings.map(findingLine).join("\n")}
@@ -94,7 +141,7 @@ Fix them with \`lesson_search\` and \`lesson_record\` only:
 - big: list the titles with \`lesson_search\` (empty query plus \`topic\`). Move groups of related lessons into narrower topics with action "move": \`<group>/<area>\` inside the same directory for a topic that is already in one, otherwise \`<topic>/<area>\` (give each new topic a description), and merge duplicates you find on the way. Aim for every note under 24KB.
 - similar: their words or titles overlap. Read both lessons. If they say the same thing, or one is an older version of the other, \`replace\` one with a merged body that keeps every distinct fact (the newer rule wins where they conflict; give \`newTitle\` when the merged lesson needs another title), then \`delete\` the other. If they differ, leave both.
 - small: if an existing broader topic clearly covers it, \`move\` its lessons there. Otherwise leave it.
-Never delete a lesson whose content is not kept in another lesson; deleted lessons go to archive/. Do not rewrite lessons that need no change. Keep lessons in Korean.
+${stale ? "- Also, in each topic you open, look for a lesson that a newer lesson replaced (a newer decision, version or procedure). Merge what is still true into the newer one and delete the outdated one.\n" : ""}Never delete a lesson whose content is not kept in another lesson; deleted lessons go to archive/. Do not rewrite lessons that need no change. Keep lessons in Korean.
 
 Finish with one short Korean sentence that says what changed (or that nothing changed). Do not run other tools, resume prior work, or produce a continuation reply.`;
 
@@ -153,6 +200,288 @@ export default function autolearn(pi: ExtensionAPI) {
 	let lastAudit = 0;
 	/** notesSignature of the lessons folder when this session last brought its index up to date. */
 	let indexedSignature: string | undefined;
+
+	// ------------------------------------------------------------ scheduled tidy
+	pi.registerFlag("autolearn-tidy", {
+		description: "Run the scheduled lesson tidy for this lessons folder once and exit (started by the timer that /autolearn schedule installs)",
+		type: "string",
+	});
+	pi.registerFlag("autolearn-tidy-now", {
+		description: "With --autolearn-tidy: run even if this host is not the owner, it already ran today or someone is working",
+		type: "boolean",
+		default: false,
+	});
+	const extensionPath = fileURLToPath(import.meta.url);
+	/** Per-host state: the last prompt in any session here (puts scheduled runs off) and the run notices already shown. */
+	const localFile = () => path.join(getAgentDir(), "autolearn-local.json");
+	type Local = { lastPrompt?: string; seenRuns?: Record<string, string> };
+	const readLocal = (): Local => {
+		try {
+			const raw = JSON.parse(fs.readFileSync(localFile(), "utf8"));
+			return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+		} catch {
+			return {};
+		}
+	};
+	const writeLocal = (change: (l: Local) => void) => {
+		try {
+			const l = readLocal();
+			change(l);
+			const tmp = `${localFile()}.${process.pid}.tmp`;
+			fs.writeFileSync(tmp, `${JSON.stringify(l, null, 1)}\n`);
+			fs.renameSync(tmp, localFile());
+		} catch {}
+	};
+	type Folder = { vault: string; vaultPath: string; folder: string; dir: string };
+	/** Lessons folders this host can reach: each vault with the folder its rules (or the default) give it. */
+	const knownFolders = (): Folder[] => {
+		const vaults = discoverVaults(cfg);
+		const out = new Map<string, Folder>();
+		for (const [vault, vaultPath] of Object.entries(vaults)) {
+			const folders = new Set(cfg.rules.filter((r) => r.vault === vault).map((r) => r.folder ?? cfg.folder));
+			if (!isExclusive(vault, cfg.rules, vaults)) folders.add(cfg.folder);
+			for (const folder of folders) {
+				try {
+					// The real path, the same one the current project's folder resolves to.
+					const dir = checkDirs(vaultPath, path.join(vaultPath, folder))?.dir;
+					if (dir) out.set(dir, { vault, vaultPath, folder, dir });
+				} catch {}
+			}
+		}
+		return [...out.values()];
+	};
+	const readSchedule = (dir: string) => parseSchedule(readTidyFile(dir).schedule);
+	const readRuns = (dir: string) => parseRuns(readTidyFile(dir).runs);
+	const appendRun = async (f: Folder, r: RunRecord) =>
+		updateTidyFile(await prepareDirs(f.vaultPath, f.dir), (raw) => void (raw.runs = withRun(parseRuns(raw.runs), r)));
+	/** The pi launcher a timer runs: pi's managed launcher when present (it finds the current release and its node). */
+	const piLauncher = (): string => {
+		const managed = path.join(getAgentDir(), "bin", "pi");
+		if (fs.existsSync(managed)) return managed;
+		for (const d of (process.env.PATH ?? "").split(path.delimiter)) if (d && fs.existsSync(path.join(d, "pi"))) return path.join(d, "pi");
+		return "pi";
+	};
+	/** The environment a timer gives the run; `schedule run` uses the same so a test run fails where the timer would. */
+	const timerEnv = (pathEnv: string): Record<string, string> => ({
+		PATH: pathEnv,
+		...(process.env.PI_CODING_AGENT_DIR ? { PI_CODING_AGENT_DIR: getAgentDir() } : {}),
+	});
+	/**
+	 * Where the timer finds node, stable across sessions so the timer is not rewritten each time. pi's
+	 * managed node needs nothing (the launcher adds it). Otherwise the first PATH directory with node
+	 * that is not a per-shell link (fnm_multishells), and as a last resort the real path of this node.
+	 */
+	const nodeDirs = (): string[] => {
+		const managed = path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local/share"), "pi-node/current/bin/node");
+		if (fs.existsSync(managed)) return [];
+		for (const d of (process.env.PATH ?? "").split(path.delimiter))
+			if (d && path.isAbsolute(d) && !d.includes("fnm_multishells") && fs.existsSync(path.join(d, "node"))) return [d];
+		try {
+			return [path.dirname(fs.realpathSync(process.execPath))];
+		} catch {
+			return [path.dirname(process.execPath)];
+		}
+	};
+	const timerSpec = (f: Folder, sc: Schedule): TimerSpec => {
+		const name = timerName(f.vault, f.folder, f.dir);
+		const argv = [
+			piLauncher(),
+			...["-p", "--no-session", "-ne", "--no-mcp", "-ns", "-np", "-nc", "-na"],
+			...["--tools", TOOLS.join(",")],
+			...["--model", sc.model],
+			...(sc.thinking ? ["--thinking", sc.thinking] : []),
+			...["-e", extensionPath, "--autolearn-tidy", f.dir, "--", TRIGGER],
+		];
+		const dirs = [...nodeDirs(), path.dirname(argv[0]), ...(process.platform === "darwin" ? ["/opt/homebrew/bin"] : []), "/usr/local/bin", "/usr/bin", "/bin"];
+		return {
+			name,
+			description: `pi-autolearn scheduled tidy of ${f.vault}/${f.folder}`,
+			argv,
+			cwd: f.dir,
+			env: timerEnv([...new Set(dirs)].join(":")),
+			marker: { dir: f.dir, agentDir: getAgentDir() },
+			log: path.join(getAgentDir(), "autolearn", `${name}.log`),
+			slots: slots(sc),
+			maxMinutes: sc.maxMinutes,
+		};
+	};
+	/** Folders whose first timer install the user declined in this session. */
+	const declined = new Set<string>();
+	/**
+	 * Keep this host's timers in line with the settings in each lessons folder: install (after asking,
+	 * the first time) or update the timer of a folder this host owns, and remove timers of folders it
+	 * no longer owns.
+	 */
+	const reconcileTimers = async (ctx: ExtensionContext) => {
+		const kind = timerKind();
+		if (!kind) return;
+		const host = hostName(cfg);
+		const keep = new Set<string>();
+		for (const f of knownFolders()) {
+			const sc = readSchedule(f.dir);
+			const name = timerName(f.vault, f.folder, f.dir);
+			if (!sc || sc.owner !== host) continue;
+			keep.add(name);
+			const spec = timerSpec(f, sc);
+			if (timerCurrent(kind, spec)) continue;
+			const had = installedTimerFiles(kind, name).length > 0;
+			if (!ctx.modelRegistry.getAvailable().some((m) => `${m.provider}/${m.id}` === sc.model)) {
+				notify(
+					`autolearn: ${f.vault}/${f.folder} 정리 담당이지만 이 기기에서 모델 ${sc.model}을(를) 쓸 수 없어 예약 실행을 ${had ? "바꾸지" : "등록하지"} 않았습니다. 인증을 추가하거나 /autolearn schedule로 모델을 바꾸세요.`,
+					"warning",
+				);
+				continue;
+			}
+			if (!had) {
+				if (declined.has(f.dir) || !ctx.hasUI) continue;
+				const ok = await ctx.ui.confirm(
+					"autolearn 예약 정리",
+					`이 기기(${host})가 ${f.vault}/${f.folder} 교훈 정리 담당입니다.\n${scheduleLine(sc)}\n예약 실행을 ${kind === "systemd" ? "systemd 사용자 타이머" : "launchd"}로 등록할까요?`,
+				);
+				if (!ok) {
+					declined.add(f.dir);
+					continue;
+				}
+			}
+			try {
+				const warnings = installTimer(kind, spec);
+				notify(`autolearn: ${f.vault}/${f.folder} 예약 정리를 ${had ? "새 설정으로 바꿨습니다" : "등록했습니다"}. ${scheduleLine(sc)}${warnings.map((w) => `\n${w}`).join("")}`, warnings.length ? "warning" : "info");
+			} catch (e) {
+				notify(`autolearn: 예약 실행을 등록하지 못했습니다: ${e instanceof Error ? e.message : String(e)}`, "warning");
+			}
+		}
+		// Timers of folders this host no longer owns, whose settings are gone, or that it cannot see any more.
+		// Only timers written for this pi config: a session with another PI_CODING_AGENT_DIR leaves them alone.
+		// A folder that is not there now (an unmounted disk) or a tidy file that cannot be read keeps its timer.
+		const removed = installedTimers(kind).filter((name) => {
+			if (keep.has(name)) return false;
+			const m = timerMarker(kind, name);
+			if (!m || m.agentDir !== getAgentDir() || !fs.existsSync(m.dir)) return false;
+			const file = path.join(m.dir, ".autolearn-tidy.json");
+			if (fs.existsSync(file) && !Object.keys(readTidyFile(m.dir)).length) return false;
+			return uninstallTimer(kind, name);
+		});
+		if (removed.length)
+			notify(`autolearn: 담당이 바뀌었거나 설정이 없어진 예약 정리 ${removed.length}개를 이 기기(${host})에서 지웠습니다 (${removed.join(", ")}).`, "info");
+	};
+	/** At session start: the newest scheduled run not shown on this host yet, and a warning when runs stopped. */
+	const scheduleNotices = () => {
+		const s = on();
+		const read = s && checkDirs(s.vaultPath, s.dir)?.dir;
+		if (!read) return;
+		const sc = readSchedule(read);
+		if (!sc) return;
+		const runs = readRuns(read);
+		const last = runs.filter((r) => r.status !== "deferred").at(-1);
+		const seen = readLocal().seenRuns?.[read];
+		if (last && (!seen || Date.parse(last.at) > Date.parse(seen))) {
+			notify(`autolearn: ${runSummary(last)}`, last.status === "failed" || last.status === "timeout" ? "warning" : "info");
+			writeLocal((l) => void (l.seenRuns = { ...(l.seenRuns ?? {}), [read]: last.at }));
+		}
+		if (overdue(sc, runs, new Date()))
+			notify(`autolearn: ${sc.owner}의 예약 정리가 ${OVERDUE_DAYS}일 넘게 끝나지 않았습니다. 그 기기가 켜져 있는지 /autolearn schedule status로 확인하세요.`, "warning");
+	};
+
+	/** A run started by the timer (--autolearn-tidy): it tidies one lessons folder and exits. */
+	let headless:
+		| { folder?: Folder; error?: string; started: boolean; recorded: boolean; findings: number; changes: Record<string, number>; timedOut: boolean; failure?: string }
+		| undefined;
+	const log = (m: string) => console.error(`[autolearn ${new Date().toISOString()}] ${m}`);
+	const startHeadless = (dir: string) => {
+		headless = { started: false, recorded: false, findings: 0, changes: {}, timedOut: false };
+		try {
+			cfg = loadConfig(configPath());
+		} catch (e) {
+			headless.error = `설정 파일을 읽을 수 없음: ${e instanceof Error ? e.message : String(e)}`;
+		}
+		const want = fs.existsSync(dir) ? fs.realpathSync(dir) : path.resolve(dir);
+		const f = headless.error ? undefined : knownFolders().find((k) => k.dir === want || fs.realpathSync(k.dir) === want);
+		if (!f) {
+			headless.error ??= `${dir}은(는) 이 기기에서 찾은 vault의 교훈 폴더가 아님`;
+			state = { kind: "off", ruled: false, reason: headless.error };
+		} else {
+			headless.folder = f;
+			state = { kind: "on", ruled: false, vault: f.vault, vaultPath: f.vaultPath, folder: f.folder, dir: f.dir };
+		}
+		syncActiveTools();
+	};
+	/** Decide whether the timer's run tidies now, and if so build the tidy prompt. */
+	const prepareHeadless = async (ctx: ExtensionContext): Promise<string | undefined> => {
+		const h = headless!;
+		if (!h.folder) {
+			log(`실행하지 않음: ${h.error}`);
+			return undefined;
+		}
+		const f = h.folder;
+		const host = hostName(cfg);
+		const force = pi.getFlag("autolearn-tidy-now") === true;
+		const sc = readSchedule(f.dir);
+		if (!sc && !force) {
+			log(`실행하지 않음: ${f.dir}에 예약 설정이 없음`);
+			return undefined;
+		}
+		const now = new Date();
+		const local = readLocal();
+		const active = recentlyActive(local.lastPrompt ? Date.parse(local.lastPrompt) : undefined, newestNoteMtime(f.dir), now.getTime());
+		const d = sc ? decideRun({ schedule: sc, host, runs: readRuns(f.dir), now, active, force }) : ({ run: true } as const);
+		if (!d.run) {
+			log(`실행하지 않음: ${d.reason}`);
+			if (d.record) await appendRun(f, { at: now.toISOString(), host, status: d.status, reason: d.reason });
+			return undefined;
+		}
+		const depth = DEPTHS[sc?.depth ?? DEFAULT_DEPTH];
+		const all = auditLessons(readNotes(f.dir), now, { maxPairs: depth.maxPairs, score: depth.score });
+		const findings = pendingFindings(all, readTidyState(f.dir));
+		if (!findings.length) {
+			log("정리할 교훈이 없음");
+			await appendRun(f, { at: now.toISOString(), host, status: "nothing" });
+			return undefined;
+		}
+		await claimTidy(await prepareDirs(f.vaultPath, f.dir), host, all, now);
+		h.started = true;
+		h.findings = findings.length;
+		capturing = "tidy";
+		const minutes = sc?.maxMinutes ?? 30;
+		setTimeout(() => {
+			h.timedOut = true;
+			log(`${minutes}분 제한에 걸려 멈춤`);
+			ctx.abort();
+		}, minutes * 60_000).unref();
+		// If abort does not end the process, stop it a little later.
+		setTimeout(() => process.exit(3), (minutes + 3) * 60_000).unref();
+		log(`정리 시작: 후보 ${findings.length}건 (깊이 ${depth.label})`);
+		return tidyPrompt(findings, depth.stale);
+	};
+	const finishHeadless = async (failure?: string) => {
+		const h = headless;
+		if (!h?.started || h.recorded || !h.folder) return;
+		h.recorded = true;
+		capturing = false;
+		const reason = failure ?? h.failure;
+		const status = h.timedOut ? "timeout" : reason ? "failed" : "ok";
+		const r: RunRecord = { at: new Date().toISOString(), host: hostName(cfg), status, findings: h.findings, changes: h.changes, ...(reason ? { reason } : {}) };
+		try {
+			await appendRun(h.folder, r);
+		} catch (e) {
+			log(`실행 기록을 남기지 못함: ${e instanceof Error ? e.message : String(e)}`);
+		}
+		log(runSummary(r));
+	};
+	pi.on("input", async (event, ctx) => {
+		if (!headless || event.text.trim() !== TRIGGER) return;
+		if (headless.started) return { action: "handled" as const };
+		try {
+			const prompt = await prepareHeadless(ctx);
+			return prompt ? { action: "transform" as const, text: prompt } : { action: "handled" as const };
+		} catch (e) {
+			log(`실패: ${e instanceof Error ? e.message : String(e)}`);
+			return { action: "handled" as const };
+		}
+	});
+	pi.on("message_end", (event) => {
+		const m = event.message as { role?: string; stopReason?: string; errorMessage?: string };
+		if (headless?.started && m.role === "assistant" && m.stopReason === "error") headless.failure = m.errorMessage || "모델 오류";
+	});
 
 	/** End the automated turn. A capture (not a tidy run) restarts the count for the next compaction capture. */
 	const finishCapture = () => {
@@ -254,6 +583,11 @@ export default function autolearn(pi: ExtensionAPI) {
 	};
 
 	pi.on("session_start", (_event, ctx) => {
+		const tidyDir = pi.getFlag("autolearn-tidy");
+		if (typeof tidyDir === "string" && tidyDir) {
+			startHeadless(tidyDir);
+			return;
+		}
 		root = projectRoot(ctx.cwd);
 		hasUI = ctx.hasUI;
 		notify = (message, level) => {
@@ -269,8 +603,16 @@ export default function autolearn(pi: ExtensionAPI) {
 		sessionOff = ctx.hasUI ? undefined : "UI가 없어 vault를 묻지 못함";
 		indexedSignature = undefined;
 		// Do not block startup on the prompt; tools stay inactive until a vault is chosen.
-		if (refresh() && ctx.hasUI) void ask(ctx);
+		const needVault = refresh() && ctx.hasUI;
+		if (needVault) void ask(ctx);
 		void syncFolder(true);
+		if (ctx.hasUI && !child) {
+			try {
+				scheduleNotices();
+			} catch {}
+			// Not while the vault question is open: two dialogs at once. The next session catches up.
+			if (!needVault) void reconcileTimers(ctx).catch(() => {});
+		}
 	});
 
 	/**
@@ -300,8 +642,9 @@ export default function autolearn(pi: ExtensionAPI) {
 			notify(`autolearn: 교훈 폴더를 확인하지 못했습니다: ${e instanceof Error ? e.message : String(e)}`, "warning");
 		}
 	};
-	pi.on("session_shutdown", () => {
+	pi.on("session_shutdown", async () => {
 		generation++;
+		await finishHeadless("실행이 끝나기 전에 pi가 종료됨");
 	});
 
 	pi.registerTool({
@@ -342,9 +685,10 @@ export default function autolearn(pi: ExtensionAPI) {
 			const s = target();
 			const r = await recordLesson(
 				// A tidy turn merges lessons it did not learn now, so replaced lessons keep their dates.
-				{ vaultPath: s.vaultPath, dir: s.dir, project: path.basename(root), host: hostName(cfg), keepDate: capturing === "tidy" },
+				{ vaultPath: s.vaultPath, dir: s.dir, project: headless ? "autolearn-tidy" : path.basename(root), host: hostName(cfg), keepDate: capturing === "tidy" },
 				p,
 			);
+			if (headless?.started) headless.changes[p.action] = (headless.changes[p.action] ?? 0) + 1;
 			let conflicts = "";
 			try {
 				const dirs = checkDirs(s.vaultPath, s.dir);
@@ -359,6 +703,10 @@ export default function autolearn(pi: ExtensionAPI) {
 		// which also fires for retries and continuations. Re-sync tools in case the session restored another loadout.
 		if (!capturing) toolCalls = 0;
 		syncActiveTools();
+		if (!headless) {
+			const last = Date.parse(readLocal().lastPrompt ?? "");
+			if (!(Date.now() - last < 60_000)) writeLocal((l) => void (l.lastPrompt = new Date().toISOString()));
+		}
 		const sections = event.systemPromptOptions.sections;
 		delete sections.autolearn;
 		if (!on()) return;
@@ -418,7 +766,11 @@ export default function autolearn(pi: ExtensionAPI) {
 	pi.on("agent_start", () => {
 		armed = false;
 	});
-	pi.on("agent_settled", () => {
+	pi.on("agent_settled", async () => {
+		if (headless) {
+			await finishHeadless();
+			return;
+		}
 		toolCalls = 0;
 		// A compactor's settle handler may have requested a capture turn just before this one ran.
 		if (!armed) finishCapture();
@@ -478,6 +830,8 @@ export default function autolearn(pi: ExtensionAPI) {
 		const s = on();
 		const read = s && checkDirs(s.vaultPath, s.dir)?.dir;
 		if (!s || !read) return undefined;
+		// A folder with a scheduled tidy is tidied by its owner's timer, not inside working sessions.
+		if (!force && readSchedule(read)) return undefined;
 		const state = readTidyState(read);
 		if (!force && !tidyDue(state)) return undefined;
 		const all = auditLessons(readNotes(read));
@@ -515,10 +869,204 @@ export default function autolearn(pi: ExtensionAPI) {
 		const read = s && checkDirs(s.vaultPath, s.dir)?.dir;
 		const tidy = read ? readTidyState(read) : undefined;
 		if (read) lines.push(`last tidy: ${tidy ? `${tidy.last} (${tidy.host})` : "never"}`);
+		const sc = read ? readSchedule(read) : undefined;
+		if (sc) lines.push(`scheduled tidy: ${scheduleLine(sc)}`);
 		const copies = read ? findConflictCopies(read) : [];
 		if (copies.length) lines.push(`sync conflict copies (merge by hand):`, ...conflictLines(copies));
 		if (cfg.legacyLessonsDir) lines.push("v1 설정 `lessonsDir`는 쓰지 않습니다. rules/projects로 vault를 정합니다.");
 		return lines.join("\n");
+	};
+
+	/** The lessons folder of the current project, as a Folder. */
+	const currentFolder = (): Folder | undefined => {
+		const s = on();
+		const read = s && checkDirs(s.vaultPath, s.dir)?.dir;
+		return s && read ? { vault: s.vault, vaultPath: s.vaultPath, folder: s.folder, dir: read } : undefined;
+	};
+	const pendingByDepth = (dir: string): Record<Depth, number> => {
+		const notes = readNotes(dir);
+		const state = readTidyState(dir);
+		return Object.fromEntries(
+			DEPTH_NAMES.map((d) => [d, pendingFindings(auditLessons(notes, new Date(), { maxPairs: DEPTHS[d].maxPairs, score: DEPTHS[d].score }), state).length]),
+		) as Record<Depth, number>;
+	};
+	const saveSchedule = async (f: Folder, sc: Omit<Schedule, "updated" | "updatedBy">) => {
+		// Save only what reads back: other hosts drop settings that do not parse.
+		if (!HOST_RE.test(sc.owner)) throw new Error(`담당 기기 이름 "${sc.owner}"은(는) 쓸 수 없습니다 (영문·숫자·._-). autolearn.json의 host로 바꾸세요.`);
+		if (!MODEL_RE.test(sc.model)) throw new Error(`모델 "${sc.model}"은(는) provider/model-id 형식이 아닙니다.`);
+		if (!parseSchedule({ ...sc })) throw new Error("예약 설정을 다시 읽을 수 없어 저장하지 않았습니다.");
+		await updateTidyFile(await prepareDirs(f.vaultPath, f.dir), (raw) => {
+			raw.schedule = { ...sc, updated: new Date().toISOString(), updatedBy: hostName(cfg) };
+		});
+	};
+	const scheduleStatus = (f: Folder): string => {
+		const sc = readSchedule(f.dir);
+		const lines = [`${f.vault}/${f.folder} (${f.dir})`];
+		if (!sc) {
+			lines.push("예약 정리: 없음 (작업 세션이 하루 한 번 정리 턴을 실행). 설정: /autolearn schedule");
+			return lines.join("\n");
+		}
+		const host = hostName(cfg);
+		lines.push(`예약 정리: ${scheduleLine(sc)}`, `설정: ${sc.updated || "?"} (${sc.updatedBy || "?"})`);
+		const kind = timerKind();
+		const name = timerName(f.vault, f.folder, f.dir);
+		if (sc.owner === host) {
+			if (!kind) lines.push("이 기기: 담당이지만 이 운영체제에서는 예약 실행을 등록할 수 없음");
+			else {
+				const current = timerCurrent(kind, timerSpec(f, sc));
+				const installed = installedTimerFiles(kind, name).length > 0;
+				lines.push(`이 기기: 담당 · 예약 실행 ${current ? "등록됨" : installed ? "옛 설정으로 등록됨 (다음 세션 시작이나 /autolearn schedule install로 고침)" : "없음 (/autolearn schedule install)"}`);
+				const next = current ? nextFiring(slots(sc), new Date()) : undefined;
+				if (next) lines.push(`다음 실행: ${shortTime(next)}${sc.deferIfActive ? " (작업 중이면 1시간씩 미룸)" : ""}`);
+				lines.push(`로그: ${timerSpec(f, sc).log}`);
+			}
+		} else lines.push(`이 기기: 담당 아님 (담당 ${sc.owner})`);
+		const runs = readRuns(f.dir);
+		if (runs.length) lines.push("최근 실행:", ...runs.slice(-5).reverse().map((r) => `- ${runSummary(r)}`));
+		if (overdue(sc, runs, new Date())) lines.push(`경고: ${OVERDUE_DAYS}일 넘게 끝난 실행이 없음`);
+		return lines.join("\n");
+	};
+	/** `key=value` words for `schedule set`; unknown keys and bad values throw. */
+	const applySet = (base: Partial<Schedule>, words: string[]): Partial<Schedule> => {
+		const next = { ...base };
+		for (const w of words) {
+			const eq = w.indexOf("=");
+			if (eq < 1) throw new Error(`"${w}"는 key=value 형식이 아닙니다. ${SCHEDULE_USAGE}`);
+			const key = w.slice(0, eq).toLowerCase();
+			const value = w.slice(eq + 1).trim();
+			if (key === "owner" && HOST_RE.test(value)) next.owner = value;
+			else if (key === "time" && parseTime(value)) next.time = parseTime(value);
+			else if (key === "days" && parseDays(value)) next.days = parseDays(value);
+			else if (key === "model" && MODEL_RE.test(value.replace(/:(off|minimal|low|medium|high|xhigh)$/, ""))) {
+				// `provider/id:level` sets the thinking level too.
+				const m = /^(.*?):(off|minimal|low|medium|high|xhigh)$/.exec(value);
+				next.model = m ? m[1] : value;
+				if (m) next.thinking = m[2];
+			} else if (key === "thinking" && (THINKING_LEVELS as readonly string[]).includes(value)) next.thinking = value;
+			else if (key === "thinking" && value === "none") delete next.thinking;
+			else if (key === "depth" && DEPTH_NAMES.includes(value as Depth)) next.depth = value as Depth;
+			else if (key === "defer" && (value === "on" || value === "off")) next.deferIfActive = value === "on";
+			else if (key === "max" && /^\d+$/.test(value) && Number(value) >= 5 && Number(value) <= 240) next.maxMinutes = Number(value);
+			else throw new Error(`알 수 없는 설정이나 값: ${w}. ${SCHEDULE_USAGE}`);
+		}
+		return next;
+	};
+	const scheduleCommand = async (arg: string, ctx: ExtensionContext) => {
+		const words = arg.split(/\s+/).filter(Boolean);
+		const sub = words[0] ?? "";
+		const f = currentFolder();
+		if (!f && sub !== "") {
+			ctx.ui.notify(`교훈 기능이 꺼져 있습니다: ${offReason()}`, "warning");
+			return;
+		}
+		const host = hostName(cfg);
+		const kind = timerKind();
+		if (sub === "") {
+			if (!ctx.hasUI) {
+				ctx.ui.notify(SCHEDULE_USAGE, "warning");
+				return;
+			}
+			const folders = knownFolders();
+			if (!folders.length) {
+				ctx.ui.notify("이 기기에서 찾은 교훈 폴더가 없습니다.", "warning");
+				return;
+			}
+			const scoped = ctx.scopedModels.map((m) => m.model);
+			const models = (scoped.length ? scoped : ctx.modelRegistry.getAvailable()).map((m) => ({ id: `${m.provider}/${m.id}`, reasoning: !!m.reasoning }));
+			const res = await scheduleWizard(ctx.ui, {
+				folders: folders.map((k) => ({ label: `${k.vault}/${k.folder}`, dir: k.dir })),
+				currentDir: f?.dir,
+				host,
+				schedule: readSchedule,
+				hosts: (dir) => knownHosts(readNotes(dir)).slice(0, 8),
+				models,
+				currentModel: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+				pending: pendingByDepth,
+			});
+			if (!res) {
+				ctx.ui.notify("예약 정리 설정을 취소했습니다.", "info");
+				return;
+			}
+			const target = folders.find((k) => k.dir === res.dir)!;
+			await saveSchedule(target, res.schedule);
+			ctx.ui.notify(`예약 정리를 저장했습니다: ${scheduleLine({ ...res.schedule, updated: "", updatedBy: "" })}`, "info");
+			if (res.schedule.owner === host) {
+				declined.delete(target.dir);
+				await reconcileTimers(ctx);
+				if (await ctx.ui.confirm("autolearn 예약 정리", "지금 한 번 시험 실행할까요? 백그라운드에서 돌고, 결과는 /autolearn schedule status에 나옵니다.")) startNow(target);
+			} else {
+				await reconcileTimers(ctx);
+				ctx.ui.notify(`${res.schedule.owner}에서 pi를 열면 예약 실행을 등록할지 묻습니다. 동기화가 끝난 뒤에 여세요.`, "info");
+			}
+			return;
+		}
+		if (sub === "status" && words.length === 1) {
+			ctx.ui.notify(scheduleStatus(f!), "info");
+			return;
+		}
+		if ((sub === "set" && words.length > 1) || (sub === "owner" && words.length === 2)) {
+			const cur = readSchedule(f!.dir);
+			const next = applySet(cur ?? { owner: host, time: "04:00", days: [], depth: DEFAULT_DEPTH, deferIfActive: true, maxMinutes: 30 }, sub === "owner" ? [`owner=${words[1]}`] : words.slice(1));
+			if (!next.model) next.model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+			if (!next.model) throw new Error("model=<provider/id>를 정하세요.");
+			await saveSchedule(f!, next as Omit<Schedule, "updated" | "updatedBy">);
+			await reconcileTimers(ctx);
+			ctx.ui.notify(scheduleStatus(f!), "info");
+			return;
+		}
+		if (sub === "install" && words.length === 1) {
+			const sc = readSchedule(f!.dir);
+			if (!sc) throw new Error("예약 설정이 없습니다. /autolearn schedule로 먼저 정하세요.");
+			if (sc.owner !== host) throw new Error(`이 기기(${host})는 담당이 아닙니다. 담당: ${sc.owner}. 바꾸려면 /autolearn schedule owner ${host}`);
+			if (!kind) throw new Error("이 운영체제에서는 예약 실행을 등록할 수 없습니다.");
+			const warnings = installTimer(kind, timerSpec(f!, sc));
+			ctx.ui.notify([scheduleStatus(f!), ...warnings].join("\n"), warnings.length ? "warning" : "info");
+			return;
+		}
+		if (sub === "off" && words.length === 1) {
+			await updateTidyFile(await prepareDirs(f!.vaultPath, f!.dir), (raw) => void delete raw.schedule);
+			const removed = kind ? uninstallTimer(kind, timerName(f!.vault, f!.folder, f!.dir)) : false;
+			ctx.ui.notify(`예약 정리를 껐습니다${removed ? " (이 기기의 예약 실행도 지움)" : ""}. 담당 기기의 예약 실행은 그 기기에서 pi를 열 때 지워지고, 작업 세션의 자동 정리가 다시 돕니다.`, "info");
+			return;
+		}
+		if (sub === "run" && words.length === 1) {
+			const sc = readSchedule(f!.dir);
+			if (!sc) throw new Error("예약 설정이 없습니다. /autolearn schedule로 먼저 정하세요.");
+			startNow(f!);
+			return;
+		}
+		if (sub === "log" && words.length === 1) {
+			const runs = readRuns(f!.dir);
+			const sc = readSchedule(f!.dir);
+			const file = sc ? timerSpec(f!, sc).log : undefined;
+			let tail = "";
+			try {
+				if (file) tail = fs.readFileSync(file, "utf8").split("\n").slice(-30).join("\n");
+			} catch {}
+			ctx.ui.notify(
+				[`최근 실행 (${runs.length}건 보관):`, ...runs.slice(-15).reverse().map((r) => `- ${runSummary(r)}`), ...(file ? [`\n${file} 마지막 30줄:`, tail || "(없음)"] : [])].join("\n"),
+				"info",
+			);
+			return;
+		}
+		ctx.ui.notify(SCHEDULE_USAGE, "warning");
+	};
+	/** Start the scheduled tidy now as a separate pi process, the way the timer would, without its checks. */
+	const startNow = (f: Folder) => {
+		const sc = readSchedule(f.dir);
+		if (!sc) return;
+		const spec = timerSpec(f, sc);
+		fs.mkdirSync(path.dirname(spec.log), { recursive: true });
+		const out = fs.openSync(spec.log, "a");
+		const argv = [...spec.argv];
+		argv.splice(argv.indexOf("--"), 0, "--autolearn-tidy-now");
+		// The timer's environment, not this session's, so API keys only in this shell do not hide a failure the timer would hit.
+		const keep = ["HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR"];
+		const env = { ...Object.fromEntries(keep.flatMap((k) => (process.env[k] ? [[k, process.env[k]!]] : []))), ...spec.env };
+		const child = spawn(argv[0], argv.slice(1), { cwd: spec.cwd, detached: true, stdio: ["ignore", out, out], env });
+		child.unref();
+		fs.closeSync(out);
+		notify(`autolearn: ${f.vault}/${f.folder} 정리를 따로 실행했습니다 (모델 ${sc.model}). 결과는 /autolearn schedule status, 진행은 ${spec.log}.`, "info");
 	};
 
 	pi.registerCommand("autolearn", {
@@ -657,6 +1205,9 @@ export default function autolearn(pi: ExtensionAPI) {
 					capturing = "tidy";
 					ctx.ui.notify(`autolearn: 교훈 ${findings.length}건을 정리하는 턴을 실행합니다.`, "info");
 					pi.sendMessage({ customType: "autolearn-tidy", content: tidyPrompt(findings), display: false }, { triggerTurn: true });
+					return;
+				} else if (verb === "schedule") {
+					await scheduleCommand(arg, ctx);
 					return;
 				} else if (verb === "reindex" && !arg) {
 					const s = on();
