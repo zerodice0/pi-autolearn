@@ -50,6 +50,9 @@ export interface Schedule {
 	/** `provider/model-id` for the tidy run. */
 	model: string;
 	thinking?: string;
+	/** Model that continues the tidy when `model` fails (usage limit, rate limit, overload, auth, outage). */
+	fallback?: string;
+	fallbackThinking?: string;
 	depth: Depth;
 	/** Put the run off (an hour at a time, three times) while someone has been working in the last 30 minutes. */
 	deferIfActive: boolean;
@@ -130,6 +133,9 @@ export function parseSchedule(raw: unknown): Schedule | undefined {
 		? [...new Set(raw.days.filter((d): d is number => Number.isInteger(d) && d >= 0 && d <= 6))].sort((a, b) => a - b)
 		: [];
 	const thinking = str(raw.thinking);
+	const fallback = str(raw.fallback);
+	const fallbackThinking = str(raw.fallbackThinking);
+	const level = (t: string | undefined) => !!t && (THINKING_LEVELS as readonly string[]).includes(t);
 	const depth = DEPTH_NAMES.includes(raw.depth as Depth) ? (raw.depth as Depth) : DEFAULT_DEPTH;
 	const maxMinutes = Number.isInteger(raw.maxMinutes) && Number(raw.maxMinutes) >= 5 && Number(raw.maxMinutes) <= 240 ? Number(raw.maxMinutes) : DEFAULT_MAX_MINUTES;
 	return {
@@ -137,7 +143,10 @@ export function parseSchedule(raw: unknown): Schedule | undefined {
 		time,
 		days,
 		model,
-		...(thinking && (THINKING_LEVELS as readonly string[]).includes(thinking) ? { thinking } : {}),
+		...(level(thinking) ? { thinking } : {}),
+		...(fallback && MODEL_RE.test(fallback) && fallback !== model
+			? { fallback, ...(level(fallbackThinking) ? { fallbackThinking } : {}) }
+			: {}),
 		depth,
 		deferIfActive: raw.deferIfActive !== false,
 		maxMinutes,
@@ -151,6 +160,7 @@ export function scheduleLine(s: Schedule): string {
 		`담당 ${s.owner}`,
 		`${daysLabel(s.days)} ${s.time}`,
 		`모델 ${s.model}${s.thinking ? `:${s.thinking}` : ""}`,
+		...(s.fallback ? [`대체 ${s.fallback}${s.fallbackThinking ? `:${s.fallbackThinking}` : ""}`] : []),
 		`깊이 ${DEPTHS[s.depth].label}`,
 		s.deferIfActive ? "작업 중이면 미룸" : "미루지 않음",
 		`최대 ${s.maxMinutes}분`,
@@ -170,6 +180,11 @@ export interface RunRecord {
 	/** Successful lesson_record calls by action. */
 	changes?: Record<string, number>;
 	reason?: string;
+	/** Model that finished (or last tried) the run. */
+	model?: string;
+	/** Set when the run moved to the fallback model: the scheduled model and why it was left. */
+	fallbackFrom?: string;
+	fallbackReason?: string;
 }
 
 export function parseRuns(raw: unknown): RunRecord[] {
@@ -186,6 +201,8 @@ export function parseRuns(raw: unknown): RunRecord[] {
 			...(Number.isInteger(r.findings) ? { findings: Number(r.findings) } : {}),
 			...(changes ? { changes } : {}),
 			...(str(r.reason) ? { reason: str(r.reason) } : {}),
+			...(str(r.model) ? { model: str(r.model) } : {}),
+			...(str(r.fallbackFrom) ? { fallbackFrom: str(r.fallbackFrom), fallbackReason: str(r.fallbackReason) ?? "" } : {}),
 		}];
 	});
 }
@@ -203,6 +220,7 @@ const clock = (d: Date) => `${two(d.getHours())}:${two(d.getMinutes())}`;
 export function runSummary(r: RunRecord): string {
 	const d = new Date(r.at);
 	const when = `${r.host}, ${localDay(d).slice(5)} ${clock(d)}`;
+	const moved = r.fallbackFrom ? ` [주 모델 ${r.fallbackFrom}: ${r.fallbackReason || "실패"} → 대체 모델 ${r.model ?? "?"}]` : "";
 	if (r.status === "ok") {
 		const c = r.changes ?? {};
 		const parts = [
@@ -213,7 +231,7 @@ export function runSummary(r: RunRecord): string {
 			c.add ? `추가 ${c.add}건` : "",
 		].filter(Boolean);
 		if (parts.length === 1) parts.push("바꾼 교훈 없음");
-		return `교훈 정리(${when}): ${parts.join(", ")}`;
+		return `교훈 정리(${when}): ${parts.join(", ")}${moved}`;
 	}
 	const label: Record<RunStatus, string> = {
 		ok: "",
@@ -223,8 +241,39 @@ export function runSummary(r: RunRecord): string {
 		failed: "실패",
 		timeout: "시간 제한으로 중단",
 	};
-	return `교훈 정리(${when}): ${label[r.status]}${r.reason ? ` — ${r.reason}` : ""}`;
+	return `교훈 정리(${when}): ${label[r.status]}${r.reason ? ` — ${r.reason}` : ""}${moved}`;
 }
+
+export type ErrorKind = "quota" | "rate_limit" | "overloaded" | "auth" | "outage" | "request" | "other";
+
+export const ERROR_LABEL: Record<ErrorKind, string> = {
+	quota: "사용량 소진",
+	rate_limit: "요청 한도 초과",
+	overloaded: "서버 과부하",
+	auth: "인증 실패",
+	outage: "연결·서버 오류",
+	request: "요청 오류",
+	other: "알 수 없는 오류",
+};
+
+/** What kind of model error ended a run, from the provider's error message. */
+export function classifyError(message: string): ErrorKind {
+	const m = message.toLowerCase();
+	if (/insufficient_quota|usage limit|usage_limit|quota|billing|credit balance|out of credits|weekly limit/.test(m)) return "quota";
+	if (/\b429\b|rate.?limit|too many requests/.test(m)) return "rate_limit";
+	if (/\b529\b|\b503\b|overload|capacity|unavailable/.test(m)) return "overloaded";
+	if (/\b401\b|\b403\b|unauthori[sz]ed|forbidden|authentication|invalid api key|api key|expired|not logged in|login/.test(m)) return "auth";
+	if (/\b5\d\d\b|timeout|timed out|econn|enotfound|eai_again|network|socket|fetch failed|internal server error/.test(m)) return "outage";
+	if (/\b400\b|\b413\b|\b422\b|invalid request|invalid_request|context length|context_length|too long|maximum context|prompt is too long/.test(m)) return "request";
+	return "other";
+}
+
+/**
+ * Whether the fallback model should take over. Not for a bad request: the same transcript would fail
+ * the same way (it is a bug to fix, not a model to replace). Every other error is about the scheduled
+ * model or its provider, which another model avoids.
+ */
+export const switchesToFallback = (kind: ErrorKind) => kind !== "request";
 
 export type Decision = { run: true } | { run: false; status: RunStatus; reason: string; record: boolean };
 

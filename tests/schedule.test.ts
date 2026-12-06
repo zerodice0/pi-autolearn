@@ -11,7 +11,7 @@ import type { Note } from "../lessons.ts";
 import {
 	decideRun, daysLabel, installTimer, installedTimerFiles, launchdPlist, overdue, parseDays, parseRuns, parseSchedule, parseTime,
 	nextFiring, recentlyActive, runSummary, type Schedule, slots, systemdUnits, timerCurrent, timerFiles, timerName, type TimerSpec, uninstallTimer, withRun,
-	installedTimers, lastScheduled, timerMarker,
+	installedTimers, lastScheduled, timerMarker, classifyError, switchesToFallback,
 } from "../schedule.ts";
 import { scheduleWizard, type WizardInput } from "../wizard.ts";
 
@@ -50,6 +50,13 @@ test("settings: times, days and stored schedules are parsed and checked", () => 
 	expect(parseSchedule({ ...base, thinking: "huge" })).not.toHaveProperty("thinking");
 	expect(parseSchedule({ ...base, model: "" })).toBeUndefined();
 	expect(parseSchedule("x")).toBeUndefined();
+	expect(parseSchedule({ ...base, fallback: "openai-codex/gpt-6.2-sol", fallbackThinking: "xhigh" })).toMatchObject({ fallback: "openai-codex/gpt-6.2-sol", fallbackThinking: "xhigh" });
+	// A fallback that is the scheduled model or not a plain name is dropped, with its thinking level.
+	for (const fallback of [base.model, "p/m\nx", ""]) {
+		const sc = parseSchedule({ ...base, fallback, fallbackThinking: "high" });
+		expect(sc).not.toHaveProperty("fallback");
+		expect(sc).not.toHaveProperty("fallbackThinking");
+	}
 	// Values from the synced file end up in timer files and a command line: only plain names pass.
 	for (const model of ["p/m\nExecStart=/bin/sh", "-p/m", "p/m x", 'p/"m', "noslash"]) expect(parseSchedule({ ...base, model })).toBeUndefined();
 	for (const owner of ["a b", "a\nb", "-x", ""]) expect(parseSchedule({ ...base, owner })).toBeUndefined();
@@ -106,6 +113,20 @@ test("decide: owner only, once a day, put off while someone works and given up a
 	expect(ok).toBe("교훈 정리(server, 12-02 04:12): 후보 18건 검토, 고침 5건, 지움 4건, 옮김 1건");
 	expect(runSummary({ at: new Date(2026, 11, 2, 4, 0).toISOString(), host: "server", status: "ok", findings: 2, changes: {} })).toEndWith("후보 2건 검토, 바꾼 교훈 없음");
 	expect(runSummary({ at: new Date(2026, 11, 2, 4, 0).toISOString(), host: "server", status: "failed", reason: "401" })).toEndWith("실패 — 401");
+	expect(runSummary({ at: new Date(2026, 11, 2, 4, 0).toISOString(), host: "server", status: "ok", findings: 3, changes: { replace: 1 }, model: "o/b", fallbackFrom: "a/a", fallbackReason: "사용량 소진" }))
+		.toEndWith("후보 3건 검토, 고침 1건 [주 모델 a/a: 사용량 소진 → 대체 모델 o/b]");
+	const kinds = {
+		quota: ["You have hit your usage limit. Try again later.", '{"type":"error","error":{"type":"insufficient_quota"}}', "billing hard limit"],
+		rate_limit: ["429 Too Many Requests", "rate_limit_error: rate limit exceeded"],
+		overloaded: ["529 overloaded_error", "503 Service Unavailable"],
+		auth: ["401 Unauthorized", "OAuth token expired; please login again"],
+		outage: ["fetch failed: ECONNRESET", "500 Internal Server Error", "request timed out"],
+		request: ["400 invalid_request_error: prompt is too long", "context_length_exceeded"],
+		other: ["something odd"],
+	} as const;
+	for (const [kind, messages] of Object.entries(kinds)) for (const m of messages) expect([m, classifyError(m)]).toEqual([m, kind]);
+	expect(switchesToFallback("quota") && switchesToFallback("auth") && switchesToFallback("other")).toBe(true);
+	expect(switchesToFallback("request")).toBe(false);
 });
 
 const spec = (over: Partial<TimerSpec> = {}): TimerSpec => ({
@@ -259,28 +280,36 @@ test("wizard: steps forward with defaults, goes back, rejects a bad time and ret
 		"직접 입력…", "3:15", pick("평일"),
 		pick("미루지 않고"),
 		pick("anthropic/claude-sonnet-4-5"), pick("high"),
+		"직접 입력…", "anthropic/claude-sonnet-4-5", // the fallback cannot be the scheduled model: the step repeats
+		pick("openai/small"),
 		pick("깊게"), pick("60분"),
 		"저장",
 	);
 	const r = await scheduleWizard(ui, w);
 	expect(r).toEqual({
 		dir: "/n",
-		schedule: { owner: "desk", time: "03:15", days: [1, 2, 3, 4, 5], model: "anthropic/claude-sonnet-4-5", thinking: "high", depth: "deep", deferIfActive: false, maxMinutes: 60 },
+		schedule: {
+			owner: "desk", time: "03:15", days: [1, 2, 3, 4, 5], model: "anthropic/claude-sonnet-4-5", thinking: "high", fallback: "openai/small",
+			depth: "deep", deferIfActive: false, maxMinutes: 60,
+		},
 	});
 	expect(seen[0]).toContain("(1/7)");
 	expect(seen.filter((t) => t.startsWith("(2/7)"))).toHaveLength(2);
 	expect(seen.some((t) => t.includes('"25:00"은(는) 시각이 아닙니다'))).toBe(true);
+	expect(seen.some((t) => t.includes("주 모델과 달라야 함"))).toBe(true);
 	expect(seen.at(-1)).toStartWith("(7/7)");
 	// The current project's folder comes first; a model without thinking levels skips that question; cancel returns nothing.
-	answers.push((o) => o[0], (o) => o[0], (o) => o[0], (o) => o[0], (o) => o[0], pick("openai/small"), (o) => o[0], (o) => o[0], "저장");
-	expect(await scheduleWizard(ui, w)).toMatchObject({ dir: "/w", schedule: { owner: "laptop", time: "04:00", model: "openai/small", depth: "light" } });
+	answers.push((o) => o[0], (o) => o[0], (o) => o[0], (o) => o[0], (o) => o[0], pick("openai/small"), (o) => o[0], (o) => o[0], (o) => o[0], "저장");
+	const second = await scheduleWizard(ui, w);
+	expect(second).toMatchObject({ dir: "/w", schedule: { owner: "laptop", time: "04:00", model: "openai/small", depth: "light" } });
+	expect(second!.schedule).not.toHaveProperty("fallback");
 	answers.push(pick("work/learn"), undefined as any);
 	expect(await scheduleWizard(ui, w)).toBeUndefined();
 });
 
 // ---------------------------------------------------------------- the run the timer starts
 
-function fakePi(flags: Record<string, unknown>, agentDir: string) {
+function fakePi(flags: Record<string, unknown>, agentDir: string, available = ["anthropic/claude-sonnet-4-5", "openai-codex/gpt-6.2-sol"]) {
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	const handlers = new Map<string, ((e: any, c: any) => unknown)[]>();
 	const tools = new Map<string, any>();
@@ -295,16 +324,29 @@ function fakePi(flags: Record<string, unknown>, agentDir: string) {
 		setActiveTools: (a: string[]) => void (active = a),
 		sendMessage: () => {},
 		events: { on: () => {}, emit: () => {} },
+		setModel: async (m: any) => {
+			if (!available.includes(`${m.provider}/${m.id}`)) return false;
+			switched.push(`${m.provider}/${m.id}`);
+			ctx.model = m;
+			return true;
+		},
+		setThinkingLevel: (t: string) => void switched.push(`thinking:${t}`),
 	};
 	let aborted = 0;
-	const ctx = { cwd: agentDir, hasUI: false, ui: { notify: () => {} }, isIdle: () => true, abort: () => void aborted++ };
+	const switched: string[] = [];
+	const split = (s: string) => ({ provider: s.slice(0, s.indexOf("/")), id: s.slice(s.indexOf("/") + 1) });
+	const ctx: any = {
+		cwd: agentDir, hasUI: false, ui: { notify: () => {} }, isIdle: () => true, abort: () => void aborted++,
+		model: split("anthropic/claude-sonnet-4-5"),
+		modelRegistry: { find: (provider: string, id: string) => ({ provider, id }), getAvailable: () => available.map(split) },
+	};
 	const emit = async (name: string, event: Record<string, unknown> = {}) => {
 		let last: unknown;
 		for (const h of handlers.get(name) ?? []) last = (await h({ type: name, ...event }, ctx)) ?? last;
 		return last;
 	};
 	autolearn(pi as any);
-	return { emit, tools, active: () => active, aborted: () => aborted };
+	return { emit, tools, active: () => active, aborted: () => aborted, switched };
 }
 
 test("timer run: tidies the owner's folder once, records the result, and skips when it is not due", async () => {
@@ -381,4 +423,59 @@ test("timer run: work in the last 30 minutes puts it off and records that; a mod
 	await now.emit("message_end", { message: { role: "assistant", stopReason: "error", errorMessage: "401 unauthorized" } });
 	await now.emit("agent_settled", { aborted: false });
 	expect(parseRuns(readTidyFile(dirs.dir).runs).at(-1)).toMatchObject({ status: "failed", reason: "401 unauthorized" });
+});
+
+test("timer run: a usage-limit error moves the run to the fallback model, which finishes it; a bad request does not", async () => {
+	const root = path.join(suiteDir, "fallback");
+	const agentDir = path.join(root, "agent");
+	const vault = path.join(root, "vault");
+	const dir = path.join(vault, "agent-lessons");
+	fs.mkdirSync(path.join(dir, "topics"), { recursive: true });
+	fs.mkdirSync(agentDir, { recursive: true });
+	fs.writeFileSync(path.join(agentDir, "autolearn.json"), JSON.stringify({ vaults: { vault }, defaultVault: "vault", host: "server" }));
+	fs.writeFileSync(path.join(dir, "topics", "a.md"), serializeNote(mk("a", [signing(1), signing(2)])));
+	const old = new Date(Date.now() - 3600_000);
+	fs.utimesSync(path.join(dir, "topics", "a.md"), old, old);
+	const dirs = await prepareDirs(fs.realpathSync(vault), dir);
+	const withFallback = { ...base, model: "anthropic/claude-sonnet-4-5", fallback: "openai-codex/gpt-6.2-sol", fallbackThinking: "xhigh" };
+	await updateTidyFile(dirs, (raw) => void (raw.schedule = withFallback));
+	const trigger = { text: "autolearn:scheduled-tidy", source: "interactive" };
+
+	const f = fakePi({ "autolearn-tidy": dir, "autolearn-tidy-now": true }, agentDir);
+	await f.emit("session_start");
+	expect(((await f.emit("input", trigger)) as any).action).toBe("transform");
+	await f.emit("message_end", { message: { role: "assistant", stopReason: "error", errorMessage: "You have hit your usage limit." } });
+	const r = (await f.emit("agent_before_settle", { entries: [], continue: false, outcome: "error" })) as any;
+	expect(r.continue).toBe(true);
+	expect(r.entries.at(-1)).toMatchObject({ customType: "autolearn-tidy-fallback" });
+	expect(f.switched).toEqual(["openai-codex/gpt-6.2-sol", "thinking:xhigh"]);
+	// Only once: a second failure of the fallback ends the run.
+	await f.tools.get("lesson_record").execute("1", { action: "delete", topic: "a", title: signing(2).title });
+	await f.emit("agent_settled", { aborted: false });
+	expect(parseRuns(readTidyFile(dirs.dir).runs).at(-1)).toMatchObject({
+		status: "ok", model: "openai-codex/gpt-6.2-sol", fallbackFrom: "anthropic/claude-sonnet-4-5", fallbackReason: "사용량 소진", changes: { delete: 1 },
+	});
+
+	// A bad request is not handed over.
+	fs.writeFileSync(path.join(dir, "topics", "a.md"), serializeNote(mk("a", [signing(3), signing(4)])));
+	fs.utimesSync(path.join(dir, "topics", "a.md"), old, old);
+	const g = fakePi({ "autolearn-tidy": dir, "autolearn-tidy-now": true }, agentDir);
+	await g.emit("session_start");
+	expect(((await g.emit("input", trigger)) as any).action).toBe("transform");
+	await g.emit("message_end", { message: { role: "assistant", stopReason: "error", errorMessage: "400 invalid_request_error: prompt is too long" } });
+	expect(await g.emit("agent_before_settle", { entries: [], continue: false, outcome: "error" })).toBeUndefined();
+	await g.emit("agent_settled", { aborted: false });
+	expect(g.switched).toEqual([]);
+	expect(parseRuns(readTidyFile(dirs.dir).runs).at(-1)).toMatchObject({ status: "failed", model: "anthropic/claude-sonnet-4-5" });
+	expect(parseRuns(readTidyFile(dirs.dir).runs).at(-1)).not.toHaveProperty("fallbackFrom");
+
+	// A scheduled model this host cannot use at all starts on the fallback.
+	fs.writeFileSync(path.join(dir, "topics", "a.md"), serializeNote(mk("a", [signing(5), signing(6)])));
+	fs.utimesSync(path.join(dir, "topics", "a.md"), old, old);
+	const h = fakePi({ "autolearn-tidy": dir, "autolearn-tidy-now": true }, agentDir, ["openai-codex/gpt-6.2-sol"]);
+	await h.emit("session_start");
+	expect(((await h.emit("input", trigger)) as any).action).toBe("transform");
+	expect(h.switched).toEqual(["openai-codex/gpt-6.2-sol", "thinking:xhigh"]);
+	await h.emit("agent_settled", { aborted: false });
+	expect(parseRuns(readTidyFile(dirs.dir).runs).at(-1)).toMatchObject({ status: "ok", fallbackFrom: "anthropic/claude-sonnet-4-5", fallbackReason: "인증 없음" });
 });

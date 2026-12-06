@@ -63,7 +63,10 @@ import {
 	DEPTH_NAMES,
 	DEPTHS,
 	type Depth,
+	classifyError,
 	decideRun,
+	ERROR_LABEL,
+	switchesToFallback,
 	HOST_RE,
 	installedTimerFiles,
 	installedTimers,
@@ -98,7 +101,8 @@ const TOOLS = ["lesson_search", "lesson_record"];
 const NONE = "이 프로젝트에서는 기록하지 않음";
 const USAGE = "Usage: /autolearn [status|on|off|auto on|auto off|min <n>|compact [on|off|min <n>]|capture|vault [<name>|none|ask]|default [<name>|none]|reindex|tidy [on|off]|schedule [status|set <key>=<value>…|owner <host>|run|log|install|off]|topic [<name>|default]|rename <from> <to>|group <prefix> <group> [<main>]|migrate-prefix]";
 const SCHEDULE_USAGE =
-	"Usage: /autolearn schedule [status|set owner=<host> time=HH:MM days=매일|평일|주말|월,수,금 model=<provider/id> thinking=<level> depth=light|normal|deep defer=on|off max=<minutes>|owner <host>|run|log|install|off]";
+	"Usage: /autolearn schedule [status|set owner=<host> time=HH:MM days=매일|평일|주말|월,수,금 model=<provider/id[:level]> thinking=<level> fallback=<provider/id[:level]>|none depth=light|normal|deep defer=on|off max=<minutes>|owner <host>|run|log|install|off]";
+const FALLBACK_RESUME = `The previous model stopped with an error. You are another model continuing the same automated lesson tidy turn. Look at the tool results above to see what was already done, then finish the remaining findings with the same rules. Do not redo changes that already succeeded. Finish with one short Korean sentence that says what changed.`;
 /** The message a scheduled tidy run starts with; the extension turns it into the tidy prompt or ends the run. */
 const TRIGGER = "autolearn:scheduled-tidy";
 /** How often a session re-checks whether the lessons need tidying. */
@@ -332,6 +336,8 @@ export default function autolearn(pi: ExtensionAPI) {
 				);
 				continue;
 			}
+			if (sc.fallback && !ctx.modelRegistry.getAvailable().some((m) => `${m.provider}/${m.id}` === sc.fallback))
+				notify(`autolearn: ${f.vault}/${f.folder}의 대체 모델 ${sc.fallback}을(를) 이 기기에서 쓸 수 없습니다. 주 모델이 실패하면 대체하지 못합니다.`, "warning");
 			if (!had) {
 				if (declined.has(f.dir) || !ctx.hasUI) continue;
 				const ok = await ctx.ui.confirm(
@@ -384,7 +390,21 @@ export default function autolearn(pi: ExtensionAPI) {
 
 	/** A run started by the timer (--autolearn-tidy): it tidies one lessons folder and exits. */
 	let headless:
-		| { folder?: Folder; error?: string; started: boolean; recorded: boolean; findings: number; changes: Record<string, number>; timedOut: boolean; failure?: string }
+		| {
+				folder?: Folder;
+				error?: string;
+				started: boolean;
+				recorded: boolean;
+				findings: number;
+				changes: Record<string, number>;
+				timedOut: boolean;
+				failure?: string;
+				schedule?: Schedule;
+				/** `provider/id` of the model the run uses now. */
+				model?: string;
+				fallbackFrom?: string;
+				fallbackReason?: string;
+		  }
 		| undefined;
 	const log = (m: string) => console.error(`[autolearn ${new Date().toISOString()}] ${m}`);
 	const startHeadless = (dir: string) => {
@@ -440,6 +460,11 @@ export default function autolearn(pi: ExtensionAPI) {
 		await claimTidy(await prepareDirs(f.vaultPath, f.dir), host, all, now);
 		h.started = true;
 		h.findings = findings.length;
+		h.schedule = sc;
+		h.model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : sc?.model;
+		// The scheduled model cannot be used on this host at all (no credentials): start on the fallback.
+		if (sc?.fallback && h.model === sc.model && !ctx.modelRegistry.getAvailable().some((m) => `${m.provider}/${m.id}` === sc.model))
+			await useFallback(ctx, "인증 없음");
 		capturing = "tidy";
 		const minutes = sc?.maxMinutes ?? 30;
 		setTimeout(() => {
@@ -452,6 +477,24 @@ export default function autolearn(pi: ExtensionAPI) {
 		log(`정리 시작: 후보 ${findings.length}건 (깊이 ${depth.label})`);
 		return tidyPrompt(findings, depth.stale);
 	};
+	/** Switch the timer's run to the fallback model. Returns false when there is none or it cannot be used. */
+	const useFallback = async (ctx: ExtensionContext, why: string): Promise<boolean> => {
+		const h = headless;
+		const sc = h?.schedule;
+		if (!h || !sc?.fallback || h.fallbackFrom) return false;
+		const slash = sc.fallback.indexOf("/");
+		const model = ctx.modelRegistry.find(sc.fallback.slice(0, slash), sc.fallback.slice(slash + 1));
+		if (!model || !(await pi.setModel(model))) {
+			log(`대체 모델 ${sc.fallback}을(를) 쓸 수 없음`);
+			return false;
+		}
+		if (sc.fallbackThinking) pi.setThinkingLevel(sc.fallbackThinking as Parameters<typeof pi.setThinkingLevel>[0]);
+		h.fallbackFrom = h.model ?? sc.model;
+		h.fallbackReason = why;
+		h.model = sc.fallback;
+		log(`주 모델 ${h.fallbackFrom}: ${why} → 대체 모델 ${sc.fallback}로 이어서 정리함`);
+		return true;
+	};
 	const finishHeadless = async (failure?: string) => {
 		const h = headless;
 		if (!h?.started || h.recorded || !h.folder) return;
@@ -459,7 +502,16 @@ export default function autolearn(pi: ExtensionAPI) {
 		capturing = false;
 		const reason = failure ?? h.failure;
 		const status = h.timedOut ? "timeout" : reason ? "failed" : "ok";
-		const r: RunRecord = { at: new Date().toISOString(), host: hostName(cfg), status, findings: h.findings, changes: h.changes, ...(reason ? { reason } : {}) };
+		const r: RunRecord = {
+			at: new Date().toISOString(),
+			host: hostName(cfg),
+			status,
+			findings: h.findings,
+			changes: h.changes,
+			...(reason ? { reason } : {}),
+			...(h.model ? { model: h.model } : {}),
+			...(h.fallbackFrom ? { fallbackFrom: h.fallbackFrom, fallbackReason: h.fallbackReason ?? "" } : {}),
+		};
 		try {
 			await appendRun(h.folder, r);
 		} catch (e) {
@@ -481,6 +533,19 @@ export default function autolearn(pi: ExtensionAPI) {
 	pi.on("message_end", (event) => {
 		const m = event.message as { role?: string; stopReason?: string; errorMessage?: string };
 		if (headless?.started && m.role === "assistant" && m.stopReason === "error") headless.failure = m.errorMessage || "모델 오류";
+	});
+	// When the scheduled model fails (after pi's own retries), continue the same run on the fallback model:
+	// the run is not settled yet, so pi -p keeps going instead of exiting.
+	pi.on("agent_before_settle", async (event, ctx) => {
+		const h = headless;
+		if (!h?.started || h.recorded || h.timedOut || !h.failure) return;
+		const kind = classifyError(h.failure);
+		if (!switchesToFallback(kind) || !(await useFallback(ctx, ERROR_LABEL[kind]))) return;
+		h.failure = undefined;
+		return {
+			entries: [...event.entries, { type: "custom_message" as const, customType: "autolearn-tidy-fallback", content: FALLBACK_RESUME, display: false }],
+			continue: true,
+		};
 	});
 
 	/** End the automated turn. A capture (not a tidy run) restarts the count for the next compaction capture. */
@@ -894,6 +959,7 @@ export default function autolearn(pi: ExtensionAPI) {
 		// Save only what reads back: other hosts drop settings that do not parse.
 		if (!HOST_RE.test(sc.owner)) throw new Error(`담당 기기 이름 "${sc.owner}"은(는) 쓸 수 없습니다 (영문·숫자·._-). autolearn.json의 host로 바꾸세요.`);
 		if (!MODEL_RE.test(sc.model)) throw new Error(`모델 "${sc.model}"은(는) provider/model-id 형식이 아닙니다.`);
+		if (sc.fallback && (!MODEL_RE.test(sc.fallback) || sc.fallback === sc.model)) throw new Error(`대체 모델 "${sc.fallback}"은(는) 주 모델과 다른 provider/model-id여야 합니다.`);
 		if (!parseSchedule({ ...sc })) throw new Error("예약 설정을 다시 읽을 수 없어 저장하지 않았습니다.");
 		await updateTidyFile(await prepareDirs(f.vaultPath, f.dir), (raw) => {
 			raw.schedule = { ...sc, updated: new Date().toISOString(), updatedBy: hostName(cfg) };
@@ -942,6 +1008,14 @@ export default function autolearn(pi: ExtensionAPI) {
 				const m = /^(.*?):(off|minimal|low|medium|high|xhigh)$/.exec(value);
 				next.model = m ? m[1] : value;
 				if (m) next.thinking = m[2];
+			} else if (key === "fallback" && value === "none") {
+				delete next.fallback;
+				delete next.fallbackThinking;
+			} else if (key === "fallback" && MODEL_RE.test(value.replace(/:(off|minimal|low|medium|high|xhigh)$/, ""))) {
+				const m = /^(.*?):(off|minimal|low|medium|high|xhigh)$/.exec(value);
+				next.fallback = m ? m[1] : value;
+				if (m) next.fallbackThinking = m[2];
+				else delete next.fallbackThinking;
 			} else if (key === "thinking" && (THINKING_LEVELS as readonly string[]).includes(value)) next.thinking = value;
 			else if (key === "thinking" && value === "none") delete next.thinking;
 			else if (key === "depth" && DEPTH_NAMES.includes(value as Depth)) next.depth = value as Depth;

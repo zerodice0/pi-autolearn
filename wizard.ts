@@ -64,6 +64,9 @@ export async function scheduleWizard(ui: WizardUI, w: WizardInput): Promise<Wiza
 		deferIfActive?: boolean;
 		model?: string;
 		thinking?: string;
+		/** null = chosen "none"; undefined = not asked yet (keep the saved one). */
+		fallback?: string | null;
+		fallbackThinking?: string;
 		depth?: Depth;
 		maxMinutes?: number;
 	} = {};
@@ -209,6 +212,49 @@ export async function scheduleWizard(ui: WizardUI, w: WizardInput): Promise<Wiza
 			v.thinking = strip(tp);
 			return "next";
 		},
+		// 5b. Fallback model.
+		async () => {
+			const none = "대체 모델 없음";
+			const cur = v.fallback === undefined ? prior?.fallback : (v.fallback ?? undefined);
+			const ids = w.models.map((m) => m.id).filter((id) => id !== v.model);
+			if (cur && !ids.includes(cur)) ids.unshift(cur);
+			const labels = ids.map((id) => mark(id, id === cur));
+			const noneLabel = mark(none, !cur);
+			const pick = await ui.select(
+				`(5/7)${note()} 대체 모델. ${v.model}이(가) 사용량 소진·요청 한도·과부하·인증·연결 오류로 멈추면 이 모델로 이어서 정리합니다.`,
+				[noneLabel, ...labels, OTHER, BACK],
+			);
+			if (pick === undefined) return "cancel";
+			if (pick === BACK) return "back";
+			if (pick === noneLabel) {
+				v.fallback = null;
+				v.fallbackThinking = undefined;
+				return "next";
+			}
+			let id: string;
+			if (pick === OTHER) {
+				const typed = await ui.input("대체 모델 (provider/model-id)", cur ?? "");
+				if (typed === undefined) return "cancel";
+				id = typed.trim();
+			} else id = ids[labels.indexOf(pick)];
+			if (!MODEL_RE.test(id) || id === v.model) {
+				warn = `대체 모델 "${id}"은(는) 쓸 수 없습니다 (provider/model-id, 주 모델과 달라야 함)`;
+				return "retry";
+			}
+			v.fallback = id;
+			const known = w.models.find((m) => m.id === id);
+			if (known && !known.reasoning) {
+				v.fallbackThinking = undefined;
+				return "next";
+			}
+			const curT = v.fallbackThinking ?? (id === prior?.fallback ? prior?.fallbackThinking : undefined) ?? "medium";
+			const tl = THINKING_LEVELS.map((t) => mark(t, t === curT));
+			const tp = await ui.select(`(5/7) 대체 모델 ${id}의 사고 수준`, [...tl, BACK]);
+			if (tp === undefined) return "cancel";
+			if (tp === BACK) return "back";
+			v.fallbackThinking = strip(tp);
+			return "next";
+		},
 		// 6. Depth.
 		async () => {
 			const pending = w.pending(v.dir!);
@@ -241,6 +287,11 @@ export async function scheduleWizard(ui: WizardUI, w: WizardInput): Promise<Wiza
 			return "save";
 		},
 	];
+	const fallback = () => {
+		const id = v.fallback === undefined ? prior?.fallback : (v.fallback ?? undefined);
+		const level = v.fallback === undefined ? prior?.fallbackThinking : v.fallbackThinking;
+		return id && id !== v.model ? { fallback: id, ...(level ? { fallbackThinking: level } : {}) } : {};
+	};
 	const result = (): WizardResult => ({
 		dir: v.dir!,
 		schedule: {
@@ -249,6 +300,7 @@ export async function scheduleWizard(ui: WizardUI, w: WizardInput): Promise<Wiza
 			days: v.days ?? [],
 			model: v.model!,
 			...(v.thinking ? { thinking: v.thinking } : {}),
+			...fallback(),
 			depth: v.depth ?? DEFAULT_DEPTH,
 			deferIfActive: v.deferIfActive ?? true,
 			maxMinutes: v.maxMinutes ?? DEFAULT_MAX_MINUTES,
