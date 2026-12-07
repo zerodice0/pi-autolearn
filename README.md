@@ -147,7 +147,22 @@ bun test            # tests/*.test.ts
 pi -ne -e ./index.ts   # 이 확장만 불러와서 실행
 ```
 
-순수 로직은 `lessons.ts`에 있고, pi와 연결하는 코드는 `index.ts`에 있습니다. `embedding.ts`는 임베딩 서버 클라이언트이며 pi-team과 같은 파일을 그대로 복사해 쓰므로, 고칠 때는 이 저장소에서 고친 뒤 복사합니다(node 내장 모듈과 `getAgentDir`만 불러옵니다). `semantic.ts`는 의미 검색과 벡터 캐시, `setup.ts`는 `/autolearn setup` 화면입니다.
+순수 로직은 `lessons.ts`에 있고, pi와 연결하는 코드는 `index.ts`에 있습니다. `embedding.ts`는 임베딩 서버 클라이언트이며 pi-team과 같은 파일을 그대로 복사해 쓰므로, 고칠 때는 이 저장소에서 고친 뒤 복사합니다(node 내장 모듈과 `getAgentDir`만 불러옵니다). `semantic.ts`는 의미 검색과 벡터 캐시, `setup.ts`는 `/autolearn setup` 화면입니다. `scripts/`는 검색 품질 측정 도구입니다(위의 「검색 품질 측정」).
+
+## 검색 품질 측정 (`scripts/search-probe.ts`)
+
+의미 검색이 실제로 잘 동작하는지 pi 세션 로그로 재는 도구입니다. bun으로 실행하며 하위 명령은 셋입니다.
+
+```sh
+bun scripts/search-probe.ts collect --hosts hostA,hostB      # 이 기기와 ssh 기기의 세션 로그에서 lesson_search 호출을 모읍니다
+bun scripts/search-probe.ts report                           # 운영 지표와 재질의율·사용률을 출력합니다
+bun scripts/search-probe.ts replay --sample 100              # 예전 검색어로 두 방식을 눈가림 판정합니다
+```
+
+- `collect`: `~/.pi/agent/sessions`와 `--hosts`로 준 기기(ssh, BatchMode)의 세션 로그를 읽습니다. 기기에서는 `lesson_search` 호출이 든 파일만 gzip tar로 받아 오고, 받은 파일은 읽은 뒤 지웁니다. `--dir [이름=]<경로>`로 이미 내려받은 세션 폴더도 읽을 수 있습니다. 호출마다 기기, 세션 파일, cwd, 시각, 검색어, topic, limit, 검색 방식(의미 검색, 이유가 있는 단어 검색, 0.14.0 이전), 지연 시간, 결과 제목과 본문, 다음 사용자 메시지 전까지의 어시스턴트 글과 도구 호출을 `events.jsonl`에 남깁니다. 닿지 않는 기기는 건너뛰고 `hosts.json`에 이유를 적습니다.
+- `report`: (a) 기기별·전체 검색 방식 비율, 단어 검색으로 물러난 이유, 의미 검색과 단어 검색의 지연 p50·p95, (b) 재질의율, (c) 사용률을 0.14.0 이전과 이후로 나눠 보여 줍니다. (b)와 (c)는 약한 신호입니다. 재질의가 첫 결과가 쓸모없었다는 뜻일 수도 있고 다른 주제를 찾는 것일 수도 있으며, 사용률은 제목이나 본문의 코드 조각이 이후 글에 나온 정도만 봅니다. 출력에는 양쪽의 호출 수와, 호출마다 다른 호출의 결과를 짝지어 잰 우연 기준선이 함께 나옵니다.
+- `replay`: 0.14.0 이전 검색어에서 고정 시드로 `--sample`개(기본 100)를 뽑아, 이 기기에서 vault를 찾을 수 있는 것만 현재 vault에서 두 방식으로 다시 검색합니다. 판정 모델(`--judge-model`, 기본 `anthropic/claude-sonnet-5-5`)이 `pi --no-session -p`로 검색어당 한 번, 어느 방식인지 모르는 채 두 목록의 제목과 짧은 본문을 보고 더 나은 쪽, 비김, 둘 다 빗나감을 고릅니다. 목록 순서는 무작위이고, 호출이 실패하면 한 번 다시 시도합니다. 결과는 승·무·둘 다 빗나감의 수와 95% 신뢰구간으로 출력하고, 판정 전체를 `judgements.jsonl`에 저장합니다. 벡터 캐시와 임베딩 상태는 데이터 폴더 안의 따로 둔 agent 폴더에 쓰며, 실제 `autolearn.json`과 `embedding.json`은 읽기만 합니다.
+- 호스트 이름, 모델, 경로는 모두 인자로 받습니다. 데이터에는 실제 검색어가 들어 있으므로 `--out`(기본 `~/.cache/search-probe-data`)이 저장소 안이면 거부합니다. 자세한 내용은 [명세의 15절](docs/LESSONS.md#15-검색-품질-측정-도구)에 있습니다.
 
 ## 0.14.0에서 바뀐 점
 

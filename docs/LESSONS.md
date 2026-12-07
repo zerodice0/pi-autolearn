@@ -406,3 +406,37 @@ lessons/AUTOLEARN.md
 - 의미 검색: `검색 방식: 의미 검색 (<모델>) · 교훈 <N>개 중 <M>개 표시`
 - 단어 검색: `검색 방식: 단어 검색 (이유: <이유>)`. 이유는 꺼짐, 주소 없음, 설정 파일 오류, 서버를 쓸 수 없음(5분 대기 포함), 서버가 모델을 읽는 중, 검색할 교훈이 없음, 벡터가 아직 없음(그 자리에서 계산하기엔 많아 백그라운드에서 만드는 중, 다른 세션이 만드는 중, 서브에이전트라 캐시에 없음) 등이다.
 - 결과 개수(기본 8, 최대 20)와 8KB 제한, 빈 query의 제목 목록은 6절 그대로다.
+
+## 15. 검색 품질 측정 도구
+
+`scripts/search-probe.ts`(bun)는 `lesson_search`의 의미 검색이 실제로 쓸모 있는지 pi 세션 로그(`~/.pi/agent/sessions/**/*.jsonl`)로 잰다. 순수 로직(파서, 지표, 표본 추출, 판정 프롬프트)은 `scripts/search-probe-core.ts`에 있고, 파일·ssh·프로세스 입출력은 `search-probe.ts`에 있다. 확장 본체는 이 도구를 불러오지 않는다.
+
+### collect
+
+- 입력: 이 기기의 세션 폴더, `--hosts a,b`(ssh), `--dir [이름=]<경로>`(이미 있는 세션 폴더). 기기마다 원격에서 `bash -s`로 스크립트를 돌려 `"toolName"` 또는 `"name"`이 `lesson_search`인 줄이 든 `.jsonl`만 tar+gzip으로 보낸다(도구 목록만 적힌 세션은 보내지 않는다). ssh는 `BatchMode=yes`, `ConnectTimeout=8`, 전달 끔이고, 기기당 제한 시간(기본 15분)과 내려받기 크기 제한(기본 600MB)이 있다. 닿지 않거나 제한을 넘은 기기는 건너뛰고 이유를 `hosts.json`에 적는다.
+- 이벤트는 세션 줄 순서대로 `toolCall`(이름 `lesson_search`)과 같은 `toolCallId`의 `toolResult`를 짝지어 만든다. 결과가 없는 호출은 버린다. 같은 기기의 같은 `toolCallId`가 여러 세션 파일에 있으면(분기한 세션) 하나만 둔다.
+- 필드: `host`, `session`(세션 폴더 기준 상대 경로), `cwd`(세션 머리말), `ts`, `callId`, `query`, `topic`, `limit`, `method`, `model`, `reason`, `latencyMs`, `isError`, `results`(주제, 제목, 본문 앞 1000자), `laterSearches`, `next`. `topic`이 문자열 `"null"` 같은 값이면 `topic`을 비우고 `nullTopic: true`를 둔다(도구는 이 값을 그 이름의 주제로 읽으므로 항상 빈 결과가 나온다).
+- `method`: 첫 줄이 `검색 방식: 의미 검색 (...)`이면 `semantic`, `검색 방식: 단어 검색 (이유: ...)`이면 `lexical`(이유는 `reason`), 그 줄이 없으면 `unlabelled`다. `unlabelled`는 0.14.0 이전의 답이며, 0.14.0 이후의 빈 검색어 호출(제목 목록)도 여기에 들어간다. 이전/이후는 이 값으로 나눈다.
+- `latencyMs`: `toolResult`에 `durationMs`가 있으면 그 값, 없으면 결과 시각에서 호출한 어시스턴트 메시지의 시각을 뺀 값이다.
+- `next`: 호출한 메시지 다음의 어시스턴트 메시지부터 다음 사용자 메시지까지의 글(`text`)과 도구 호출(`toolCall`, 인자는 JSON)이다. 생각(thinking)은 넣지 않는다. 항목은 4000자, 이벤트당 200개로 자른다. 같은 메시지에서 함께 부른 도구는 넣지 않는다. `laterSearches`는 자르기 전에 센 뒤 이어진 `lesson_search` 호출 수다.
+
+### report
+
+- (a) 기기별·전체: 검색 방식 비율, 단어 검색 이유(숫자와 괄호 안 설명을 지워 묶는다), 빈 답 비율, 의미/단어(이름표 있음)/이름표 없음의 지연 p50·p95(최근접 순위법).
+- (b) 재질의율: `laterSearches > 0`인 호출의 비율. 빈 검색어 호출은 뺀다. 이전과 이후, 이후는 방식별로 나눈다.
+- (c) 사용률: 결과가 있는 호출 중, 돌려준 교훈의 전체 제목이나 본문의 특징 문구(백틱 코드 조각과 「인용」, 10~80자, 검색어에 없는 것)가 `next`의 글과 도구 인자(다른 `lesson_search` 호출 제외)에 나오는 비율. 제목만 센 값도 함께 보인다. 우연 기준선은 호출마다 다른 호출의 결과를 짝지어 같은 방식으로 잰 값이다.
+- (b)와 (c)는 약한 신호다. 재질의는 첫 결과가 빗나갔다는 뜻일 수도 있지만 다른 주제를 찾거나 일부러 이어 찾는 경우도 포함하고, 재질의가 없다고 결과가 도움이 됐다는 뜻은 아니다. 사용률은 문구가 우연히 겹친 경우(공통 명령어, 경로)를 포함하고 같은 프로젝트에서 반복되는 문구는 기준선보다 높게 나온다. 이후 쪽은 표본이 작을 수 있어 출력에 양쪽의 호출 수와 95% 신뢰구간(Wilson)을 적는다.
+
+### replay
+
+- 표본: 이전 이벤트 중 검색어가 있고 오류가 아닌 것을 정렬한 뒤 시드(기본 1)로 섞어 `--sample`개(기본 100)가 찰 때까지 훑는다. 같은 검색어·topic·limit·cwd의 반복은 건너뛰고(중복), 이 기기에서 vault를 못 찾는 것도 건너뛰며, 건너뛴 이유별 수를 센다.
+- vault 찾기: 이벤트의 cwd에서 `projectRoot`와 `resolveProject`(`autolearn.json`과 Obsidian vault 목록)를 확장과 같은 코드로 부른다. 규칙도 저장된 선택도 없고 cwd가 이 기기에 없으면 기본 vault로 짐작할 뿐이므로 건너뛴다.
+- 검색: 현재 vault에서 같은 topic·limit로 `searchLessons`(단어)와 `searchLessonsSemantic`(의미)을 부른다. `topic`의 `"null"`은 비운다. 시작할 때 쓰는 vault의 벡터 캐시를 다 채우고, 의미 검색이 단어 검색으로 물러나면 그 질의는 판정에서 빼고 이유와 함께 센다. 두 목록의 (주제, 제목) 순서가 같으면 판정하지 않고 「같은 목록」으로 센다.
+- 판정: `pi --no-session --no-tools --no-extensions --no-skills --no-context-files --no-prompt-templates --no-mcp --no-themes --model <id> -p <프롬프트>`(검색어당 한 번, 제한 시간 기본 180초, 실패하거나 답을 읽지 못하면 한 번 다시). 프롬프트에는 방식 이름 없이 검색어, topic, 목록 A와 B(제목과 본문 앞 300자)만 넣고 `{"verdict": "A"|"B"|"tie"|"both_miss", "reason": "..."}`로 답하게 한다. 어느 방식이 A인지는 무작위다. 판정 프로세스는 로그인 때문에 실제 agent 폴더를 쓰고(`--judge-agent-dir`), 의미 검색 코드는 `PI_CODING_AGENT_DIR`을 데이터 폴더 안의 `replay-agent/`로 돌려 벡터 캐시와 상태를 거기에만 쓴다.
+- 출력: 의미 승, 단어 승, 비김, 둘 다 빗나감의 수와 95% 신뢰구간, 승부가 난 것 중 의미 검색의 비율, 방식별 예시 이유. 전부 `judgements.jsonl`에 저장한다.
+- 한계: 판정 모델 한 개의 의견이며 A 쪽을 더 고르는 위치 편향이 있을 수 있다(목록 순서를 무작위로 섞어 상쇄한다). 검색은 현재 vault로 다시 하므로 그때 에이전트가 본 결과가 아니다. 판정은 검색어만 보고 에이전트가 실제로 찾던 것을 모른다.
+
+### 데이터
+
+`--out`(기본 `~/.cache/search-probe-data`)에 `events.jsonl`, `hosts.json`, `report.txt`, `judgements.jsonl`, `replay-summary.txt`, `replay-agent/`가 생긴다. 실제 검색어와 교훈 본문이 들어 있으므로 저장소 안은 거부하며, 커밋하지 않는다. 호스트 이름, 모델, 경로는 모두 인자로 받는다.
+
