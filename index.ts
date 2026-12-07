@@ -48,6 +48,7 @@ import {
 	readTidyState,
 	rebuildIndex,
 	recordLesson,
+	requestedSearchLimit,
 	type Resolution,
 	resolveProject,
 	setProjectChoice,
@@ -97,7 +98,7 @@ import {
 } from "./schedule.ts";
 import { scheduleWizard } from "./wizard.ts";
 import { ensureEmbeddingChoice, embeddingStatus, embeddingStatusLine, probeEmbedding, registerEmbeddingPrompter } from "./embedding.ts";
-import { searchLessonsSemantic } from "./semantic.ts";
+import { searchLessonsSemanticDetail } from "./semantic.ts";
 import { autolearnSetup } from "./setup.ts";
 
 const TOOLS = ["lesson_search", "lesson_record"];
@@ -157,7 +158,7 @@ const REFUSED =
 
 const SEARCH_DESC = `Search the lesson notes (topics/*.md in the lessons folder of this project's vault).
 The whitespace-separated words of \`query\` are matched case-insensitively against one lesson section and its topic's name/description. Lessons containing every word come first; lessons containing only some follow, ranked by how many and how rare the matched words are.
-Returns \`topic › title\`, the meta line and the body (default 8 results, max 20, output capped at 8KB). With no match, returns the topic list.
+Returns \`topic › title\`, the meta line and the body (default 5 results, max 20, output capped at 8KB). With no match, returns the topic list.
 When an embedding server is configured and answers, lessons are instead ranked by meaning (similarity to the whole query), and the first line of the result says which method ran; otherwise the word match above is used.
 An empty \`query\` with \`topic\` lists every title in that topic with its date.
 Omit \`topic\` and \`limit\` when you do not set them; never pass the text \"null\".`;
@@ -737,12 +738,31 @@ export default function autolearn(pi: ExtensionAPI) {
 		parameters: Type.Object({
 			query: Type.String({ description: "space-separated words; lessons with every word come first" }),
 			topic: Type.Optional(Type.String({ description: "limit to one topic; omit to search all topics (never the text \"null\")" })),
-			limit: Type.Optional(Type.Number({ description: "max results (default 8, max 20); omit for the default" })),
+			limit: Type.Optional(Type.Number({ description: "max results (default 5, max 20); omit for the default" })),
 		}),
-		async execute(_id, p) {
+		async execute(id, p) {
 			const t = target();
-			const result = t.read ? await searchLessonsSemantic(t.read, p, { child }) : "아직 기록된 교훈이 없습니다.";
-			return { content: text(result), details: { vault: t.vault } };
+			const r = t.read
+				? await searchLessonsSemanticDetail(t.read, p, { child })
+				: (() => {
+						const none = "아직 기록된 교훈이 없습니다.";
+						return { text: none, returned: 0, legacyText: requestedSearchLimit(p.limit) === null ? none : null };
+					})();
+			// Measurement record (not model context): what this call returned and what the old default limit would have.
+			try {
+				pi.appendEntry("ctx-probe", {
+					v: 1,
+					item: "lesson-search",
+					toolCallId: id,
+					requestedLimit: requestedSearchLimit(p.limit),
+					returned: r.returned,
+					returnedChars: r.text.length,
+					oldDefaultChars: r.legacyText === null ? null : r.legacyText.length,
+				});
+			} catch {
+				// A probe failure never changes the answer.
+			}
+			return { content: text(r.text), details: { vault: t.vault } };
 		},
 	});
 

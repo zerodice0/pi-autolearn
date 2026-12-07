@@ -6,7 +6,7 @@ import * as path from "node:path";
 import {
 	DEFAULT_RULES, NOTE_WARN_BYTES, defaultVaultOf, TopicCache, auditLessons, buildPromptBlock, claimTidy, discoverVaults, findingKey,
 	parseConfig, parseNote, pendingFindings, prepareDirs, readTidyState, renderIndex, tidyDue, titleSimilarity,
-	checkDirs, isExclusive, isProjectTopic, listTopics, ownTopics, planGroup, planPrefixMigration, planRename, renameTopics, projectRoot, projectTopic, readNotes, recordLesson, resolveProject, searchLessons, searchLimit, searchTopic, serializeNote,
+	checkDirs, defaultSearchLimit, requestedSearchLimit, searchLessonsDetail, isExclusive, isProjectTopic, listTopics, ownTopics, planGroup, planPrefixMigration, planRename, renameTopics, projectRoot, projectTopic, readNotes, recordLesson, resolveProject, searchLessons, searchLimit, searchTopic, serializeNote,
 	replacedMeta, similarLessons, lessonTokens, setProjectChoice, updateConfig, vaultChoices, rebuildIndex, updateIndex, findConflictCopies, conflictLines, conflictWarning, notesSignature,
 } from "../lessons.ts";
 import type { Note, RecordInput } from "../lessons.ts";
@@ -314,12 +314,82 @@ test("search: a lesson worded differently still shows up, and a rare matched wor
 	expect(hits(result)).toHaveLength(5);
 });
 
-test("search: defaults to 8 hits and clamps the limit to 20", () => {
+/** Runs `fn` with PI_CTX_LESSON_LIMIT set to `value` (unset for undefined), then restores it. */
+function withLessonLimit<T>(value: string | undefined, fn: () => T): T {
+	const saved = process.env.PI_CTX_LESSON_LIMIT;
+	if (value === undefined) delete process.env.PI_CTX_LESSON_LIMIT;
+	else process.env.PI_CTX_LESSON_LIMIT = value;
+	try {
+		return fn();
+	} finally {
+		if (saved === undefined) delete process.env.PI_CTX_LESSON_LIMIT;
+		else process.env.PI_CTX_LESSON_LIMIT = saved;
+	}
+}
+
+test("search: defaults to 5 hits, an explicit limit works and is clamped to 20", () => {
 	const dir = fixture("search-limit");
 	writeTopic(dir, "git", "Git", Array.from({ length: 24 }, (_, i) => lesson(`Match ${i}`, "짧은 본문")));
-	expect(hits(searchLessons(dir, { query: "match" }))).toHaveLength(8);
-	expect(hits(searchLessons(dir, { query: "match", limit: 3 }))).toHaveLength(3);
-	expect(hits(searchLessons(dir, { query: "match", limit: 100 }))).toHaveLength(20);
+	withLessonLimit(undefined, () => {
+		expect(hits(searchLessons(dir, { query: "match" }))).toHaveLength(5);
+		expect(hits(searchLessons(dir, { query: "match", limit: 3 }))).toHaveLength(3);
+		expect(hits(searchLessons(dir, { query: "match", limit: 8 }))).toHaveLength(8);
+		expect(hits(searchLessons(dir, { query: "match", limit: 100 }))).toHaveLength(20);
+		// a limit that is not a number is not given
+		expect(hits(searchLessons(dir, { query: "match", limit: "null" }))).toHaveLength(5);
+	});
+});
+
+test("search: PI_CTX_LESSON_LIMIT=0 restores the old default 8; other values are the default, bad values are 5", () => {
+	const dir = fixture("search-limit-switch");
+	writeTopic(dir, "git", "Git", Array.from({ length: 24 }, (_, i) => lesson(`Match ${i}`, "짧은 본문")));
+	const count = (env: string | undefined, limit?: unknown) => withLessonLimit(env, () => hits(searchLessons(dir, { query: "match", limit })).length);
+	expect(count("0")).toBe(8);
+	expect(count("0", 2)).toBe(2);
+	expect(count("0", "null")).toBe(8);
+	expect(count("3")).toBe(3);
+	expect(count("99")).toBe(20);
+	expect(count("abc")).toBe(5);
+	expect(count("")).toBe(5);
+	expect(withLessonLimit("0", defaultSearchLimit)).toBe(8);
+	expect(withLessonLimit(undefined, defaultSearchLimit)).toBe(5);
+});
+
+test("search: the probe detail reports the returned count and the size the old default 8 would have returned", () => {
+	const dir = fixture("search-limit-probe");
+	writeTopic(dir, "git", "Git", Array.from({ length: 24 }, (_, i) => lesson(`Match ${i}`, "짧은 본문")));
+	withLessonLimit(undefined, () => {
+		const d = searchLessonsDetail(dir, { query: "match" });
+		expect(d.returned).toBe(5);
+		expect(d.text).toBe(searchLessons(dir, { query: "match" }));
+		// the old answer is exactly what limit 8 returns
+		expect(d.legacyText).toBe(searchLessons(dir, { query: "match", limit: 8 }));
+		expect(d.legacyText!.length).toBeGreaterThan(d.text.length);
+		// null-like limits count as not given
+		expect(searchLessonsDetail(dir, { query: "match", limit: "null" }).legacyText).toBe(d.legacyText);
+		// an explicit limit has no old-default size
+		const e = searchLessonsDetail(dir, { query: "match", limit: 3 });
+		expect(e.returned).toBe(3);
+		expect(e.legacyText).toBeNull();
+		// fewer hits than the limit
+		writeTopic(dir, "few", "Few", [lesson("Rare one", "b"), lesson("Rare two", "b")]);
+		expect(searchLessonsDetail(dir, { query: "rare" })).toMatchObject({ returned: 2 });
+		expect(searchLessonsDetail(dir, { query: "rare" }).legacyText).toBe(searchLessonsDetail(dir, { query: "rare" }).text);
+		// no hit, and a title listing: nothing depends on the limit
+		expect(searchLessonsDetail(dir, { query: "zzzz" }).returned).toBe(0);
+		expect(searchLessonsDetail(dir, { query: "", topic: "git" }).legacyText).toBe(searchLessons(dir, { query: "", topic: "git" }));
+	});
+	// switch off: the default is already 8, so both sizes agree
+	withLessonLimit("0", () => {
+		const d = searchLessonsDetail(dir, { query: "match" });
+		expect(d.returned).toBe(8);
+		expect(d.legacyText).toBe(d.text);
+	});
+	expect(requestedSearchLimit(undefined)).toBeNull();
+	expect(requestedSearchLimit("null")).toBeNull();
+	expect(requestedSearchLimit(" ")).toBeNull();
+	expect(requestedSearchLimit(4)).toBe(4);
+	expect(requestedSearchLimit("6")).toBe(6);
 });
 
 test("search: truncates Korean text by UTF-8 bytes without splitting a character", () => {
@@ -1112,8 +1182,14 @@ test("search: a missing topic and the texts null, undefined, none or blank all m
 test("search: topic and limit normalisation", () => {
 	expect(searchTopic(" Git ")).toBe("git");
 	for (const t of [undefined, null, 5, ...NO_TOPIC]) expect(searchTopic(t)).toBeUndefined();
-	expect(searchLimit(undefined)).toBe(8);
-	for (const l of ["null", "", "  ", "undefined", null, NaN, Infinity, {}]) expect(searchLimit(l)).toBe(8);
+	withLessonLimit(undefined, () => {
+		expect(searchLimit(undefined)).toBe(5);
+		for (const l of ["null", "", "  ", "undefined", null, NaN, Infinity, {}]) expect(searchLimit(l)).toBe(5);
+	});
+	withLessonLimit("0", () => {
+		expect(searchLimit(undefined)).toBe(8);
+		for (const l of ["null", "", "  ", "undefined", null, NaN, Infinity, {}]) expect(searchLimit(l)).toBe(8);
+	});
 	expect(searchLimit(3)).toBe(3);
 	expect(searchLimit("3")).toBe(3);
 	expect(searchLimit(100)).toBe(20);

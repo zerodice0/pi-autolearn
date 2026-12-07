@@ -377,8 +377,10 @@ function fakePi(hasUI: boolean, ui: object = {}) {
 		getActiveTools: () => active,
 		setActiveTools: (a: string[]) => void (active = a),
 		sendMessage: () => {},
+		appendEntry: (customType: string, data: unknown) => void entries.push({ customType, data }),
 		events: { on: () => {}, emit: () => {} },
 	};
+	const entries: { customType: string; data: any }[] = [];
 	const notes: string[] = [];
 	const ctx: any = { cwd: vault, hasUI, ui: { notify: (m: string) => void notes.push(m), select: async () => undefined, input: async () => undefined, confirm: async () => false, ...ui }, isIdle: () => true };
 	const emit = async (name: string, event: Record<string, unknown> = {}) => {
@@ -387,7 +389,7 @@ function fakePi(hasUI: boolean, ui: object = {}) {
 		return last;
 	};
 	autolearn(pi as any);
-	return { emit, tools, commands, ctx, notes };
+	return { emit, tools, commands, ctx, notes, entries };
 }
 
 const configure = () => fs.writeFileSync(path.join(agentDir, "autolearn.json"), JSON.stringify({ vaults: { vault }, defaultVault: "vault", host: "laptop", autoTidy: false }));
@@ -562,4 +564,90 @@ test("semantic: topic null-like texts mean no topic on the semantic path, the wo
 	expect(titles(lexical)).toEqual(["signing"]);
 	for (const topic of noTopic) expect(await searchLessonsSemantic(dir, { query: "codesign", topic })).toBe(lexical);
 	expect(titles(await searchLessonsSemantic(dir, { query: "codesign", topic: "tools" }))).toEqual([]);
+});
+
+// ---------------------------------------------------------------- default limit 5 and the lesson-search probe
+
+const manyCars = () => writeNote("cars", Array.from({ length: 12 }, (_, i) => lesson(`car ${i}`, `the automobile needs repeat checks ${i} ${"x".repeat(200)}`)));
+const withLimitEnv = async (value: string | undefined, fn: () => Promise<void>) => {
+	const prev = process.env.PI_CTX_LESSON_LIMIT;
+	if (value === undefined) delete process.env.PI_CTX_LESSON_LIMIT;
+	else process.env.PI_CTX_LESSON_LIMIT = value;
+	try {
+		await fn();
+	} finally {
+		if (prev === undefined) delete process.env.PI_CTX_LESSON_LIMIT;
+		else process.env.PI_CTX_LESSON_LIMIT = prev;
+	}
+};
+
+test("semantic: the default is 5 results, PI_CTX_LESSON_LIMIT=0 restores 8, an explicit limit still wins", async () => {
+	manyCars();
+	const s = fakeServer();
+	try {
+		useServer(s.url);
+		await searchLessonsSemantic(dir, { query: "vehicle" });
+		await pendingBuild(dir);
+		await withLimitEnv(undefined, async () => {
+			const out = await searchLessonsSemantic(dir, { query: "vehicle" });
+			expect(titles(out)).toHaveLength(5);
+			expect(firstLine(out)).toBe("검색 방식: 의미 검색 (test/embed-1) · 교훈 12개 중 5개 표시");
+			expect(titles(await searchLessonsSemantic(dir, { query: "vehicle", limit: 3 }))).toHaveLength(3);
+			expect(titles(await searchLessonsSemantic(dir, { query: "vehicle", limit: 8 }))).toHaveLength(8);
+		});
+		await withLimitEnv("0", async () => {
+			expect(titles(await searchLessonsSemantic(dir, { query: "vehicle" }))).toHaveLength(8);
+			expect(titles(await searchLessonsSemantic(dir, { query: "vehicle", limit: 2 }))).toHaveLength(2);
+		});
+	} finally {
+		s.stop();
+	}
+});
+
+test("wiring: every lesson_search call appends a lesson-search probe; oldDefaultChars only without a limit", async () => {
+	manyCars();
+	configure();
+	const s = fakeServer();
+	try {
+		useServer(s.url);
+		const f = fakePi(false);
+		await f.emit("session_start");
+		const tool = f.tools.get("lesson_search");
+		await tool.execute("warm", { query: "vehicle" }); // starts the vector fill
+		await pendingBuild(dir);
+		await withLimitEnv(undefined, async () => {
+			f.entries.length = 0;
+			const a = await tool.execute("c1", { query: "vehicle" });
+			const textA = a.content[0].text as string;
+			expect(titles(textA)).toHaveLength(5);
+			const old = await searchLessonsSemantic(dir, { query: "vehicle", limit: 8 });
+			expect(f.entries).toHaveLength(1);
+			expect(f.entries[0].customType).toBe("ctx-probe");
+			expect(f.entries[0].data).toEqual({
+				v: 1, item: "lesson-search", toolCallId: "c1", requestedLimit: null, returned: 5, returnedChars: textA.length, oldDefaultChars: old.length,
+			});
+			expect(old.length).toBeGreaterThan(textA.length);
+			// a null-like limit is not given
+			await tool.execute("c2", { query: "vehicle", limit: "null" });
+			expect(f.entries[1].data).toMatchObject({ toolCallId: "c2", requestedLimit: null, returned: 5, oldDefaultChars: old.length });
+			// an explicit limit: no old-default size
+			const b = await tool.execute("c3", { query: "vehicle", limit: 3 });
+			expect(f.entries[2].data).toEqual({
+				v: 1, item: "lesson-search", toolCallId: "c3", requestedLimit: 3, returned: 3, returnedChars: (b.content[0].text as string).length, oldDefaultChars: null,
+			});
+			// word search (server off) is probed the same way
+			fs.writeFileSync(path.join(agentDir, "embedding.json"), JSON.stringify({ mode: "off" }));
+			resetEmbeddingState();
+			const w = await tool.execute("c4", { query: "automobile" });
+			expect(f.entries[3].data).toMatchObject({ toolCallId: "c4", requestedLimit: null, returned: 5, returnedChars: (w.content[0].text as string).length });
+			expect(f.entries[3].data.oldDefaultChars).toBeGreaterThan(f.entries[3].data.returnedChars);
+		});
+		await withLimitEnv("0", async () => {
+			f.entries.length = 0;
+			const c = await tool.execute("c5", { query: "automobile" });
+			expect(f.entries[0].data).toMatchObject({ returned: 8, returnedChars: (c.content[0].text as string).length, oldDefaultChars: (c.content[0].text as string).length });
+		});
+	} finally {
+		s.stop();
+	}
 });

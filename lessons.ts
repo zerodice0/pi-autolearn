@@ -23,7 +23,9 @@ export const MAX_BODY = 1000;
 export const MAX_DESCRIPTION = 120;
 export const NOTE_WARN_BYTES = 24 * 1024;
 export const SEARCH_MAX_BYTES = 8 * 1024;
-export const SEARCH_DEFAULT_LIMIT = 8;
+/** The default before the PI_CTX_LESSON_LIMIT switch: what `PI_CTX_LESSON_LIMIT=0` restores. */
+export const SEARCH_LEGACY_LIMIT = 8;
+export const SEARCH_DEFAULT_LIMIT = 5;
 export const SEARCH_MAX_LIMIT = 20;
 export const PROMPT_MAX_CHARS = 3000;
 
@@ -1688,27 +1690,62 @@ export function searchTopic(topic: unknown): string | undefined {
 }
 
 /**
- * Number of results a search returns: the requested `limit` within 1..SEARCH_MAX_LIMIT, default SEARCH_DEFAULT_LIMIT.
- * A limit that is not a finite number (a number written as text is accepted), such as the text "null", is the default.
+ * The result count a search without `limit` returns. `PI_CTX_LESSON_LIMIT` unset or not a number: SEARCH_DEFAULT_LIMIT;
+ * `0`: SEARCH_LEGACY_LIMIT (the switch off); a whole number from 1 to SEARCH_MAX_LIMIT: that number.
+ */
+export function defaultSearchLimit(): number {
+	const raw = process.env.PI_CTX_LESSON_LIMIT?.trim();
+	if (!raw) return SEARCH_DEFAULT_LIMIT;
+	const n = Number(raw);
+	if (!Number.isFinite(n)) return SEARCH_DEFAULT_LIMIT;
+	if (n === 0) return SEARCH_LEGACY_LIMIT;
+	return Math.min(SEARCH_MAX_LIMIT, Math.max(1, Math.floor(n)));
+}
+
+/**
+ * The `limit` a caller asked for, or null when none was given. A limit that is not a finite number (a number written
+ * as text is accepted), such as the text "null", counts as not given.
+ */
+export function requestedSearchLimit(limit?: unknown): number | null {
+	const n = typeof limit === "number" ? limit : typeof limit === "string" && limit.trim() ? Number(limit) : NaN;
+	return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Number of results a search returns: the requested `limit` within 1..SEARCH_MAX_LIMIT, otherwise `defaultSearchLimit()`
+ * (5, or 8 with PI_CTX_LESSON_LIMIT=0). A limit that is not a finite number, such as the text "null", is the default.
  */
 export const searchLimit = (limit?: unknown) => {
-	const n = typeof limit === "number" ? limit : typeof limit === "string" && limit.trim() ? Number(limit) : NaN;
-	return Math.min(SEARCH_MAX_LIMIT, Math.max(1, Math.floor(Number.isFinite(n) ? n : SEARCH_DEFAULT_LIMIT)));
+	const n = requestedSearchLimit(limit);
+	return Math.min(SEARCH_MAX_LIMIT, Math.max(1, Math.floor(n ?? defaultSearchLimit())));
 };
 
+/**
+ * A search answer with what the probe needs. `returned`: results shown. `legacyText`: the answer the old default
+ * (SEARCH_LEGACY_LIMIT) would have produced from the same ranking, only when no `limit` was given; null otherwise.
+ */
+export type SearchAnswer = { text: string; returned: number; legacyText: string | null };
+
 export function searchLessons(dir: string, q: { query: string; topic?: unknown; limit?: unknown }): string {
+	return searchLessonsDetail(dir, q).text;
+}
+
+export function searchLessonsDetail(dir: string, q: { query: string; topic?: unknown; limit?: unknown }): SearchAnswer {
 	const topic = searchTopic(q.topic);
 	const limit = searchLimit(q.limit);
+	const noLimit = requestedSearchLimit(q.limit) === null;
+	// A listing that does not depend on the limit is the same answer under the old default.
+	const same = (text: string, returned: number): SearchAnswer => ({ text, returned, legacyText: noLimit ? text : null });
 	const terms = [...new Set(q.query.toLowerCase().split(/\s+/).filter(Boolean))];
 	const notes = readNotes(dir, topic);
 	if (!terms.length && topic) {
 		// An empty query with a topic lists that topic's titles (for merging or splitting a large note).
-		if (!notes.length) return `주제 "${topic}"가 없습니다.`;
+		if (!notes.length) return same(`주제 "${topic}"가 없습니다.`, 0);
 		const blocks = notes.map((n) => {
 			const lines = n.lessons.map((l) => `- ${l.title} (${lessonDate(l.meta) || "날짜 없음"})`);
 			return `${n.topic} (${n.lessons.length}) — ${n.description}\n${lines.join("\n") || "(교훈 없음)"}`;
 		});
-		return truncateBytes(blocks.join("\n\n"), 2 * SEARCH_MAX_BYTES, "\n… (16KB에서 잘림)");
+		return same(truncateBytes(blocks.join("\n\n"), 2 * SEARCH_MAX_BYTES, "\n… (16KB에서 잘림)"), notes.length);
 	}
 	// Lessons with every word come first. Lessons with only some of them follow, so a search worded
 	// differently from an existing lesson still shows it; more and rarer matched words rank higher.
@@ -1731,21 +1768,29 @@ export function searchLessons(dir: string, q: { query: string; topic?: unknown; 
 	const ranked = found
 		.map((f, order) => ({ ...f, order, full: f.matched.length === terms.length, score: f.matched.reduce((s, t) => s + weight(t), 0) }))
 		.sort((x, y) => Number(y.full) - Number(x.full) || y.score - x.score || y.inTitle - x.inTitle || x.order - y.order);
-	const shown = ranked.slice(0, limit);
-	const hits = shown.map((f, i) => `${!f.full && (i === 0 || shown[i - 1].full) ? "--- 일부 단어만 일치 ---\n\n" : ""}${show(f.topic, f.l)}`);
-	const full = ranked.filter((f) => f.full).length;
-	if (!hits.length) {
-		const list = readNotes(dir).map((n) => topicLine({ topic: n.topic, description: n.description, count: n.lessons.length, bytes: 0 }));
-		return truncateBytes(
-			`일치하는 교훈이 없습니다${topic ? ` (topic: ${topic})` : ""}. 주제 목록:\n${list.join("\n") || "(주제 없음)"}`,
-			SEARCH_MAX_BYTES,
-		);
-	}
-	const header =
-		full === ranked.length
-			? `${full}개 중 ${hits.length}개 표시`
-			: `모든 단어 일치 ${full}개, 일부 일치 ${ranked.length - full}개 중 ${hits.length}개 표시`;
-	return truncateBytes(`${header}\n\n${hits.join("\n\n")}`, SEARCH_MAX_BYTES);
+	const render = (n: number) => {
+		const shown = ranked.slice(0, n);
+		const hits = shown.map((f, i) => `${!f.full && (i === 0 || shown[i - 1].full) ? "--- 일부 단어만 일치 ---\n\n" : ""}${show(f.topic, f.l)}`);
+		const full = ranked.filter((f) => f.full).length;
+		if (!hits.length) {
+			const list = readNotes(dir).map((n) => topicLine({ topic: n.topic, description: n.description, count: n.lessons.length, bytes: 0 }));
+			return truncateBytes(
+				`일치하는 교훈이 없습니다${topic ? ` (topic: ${topic})` : ""}. 주제 목록:\n${list.join("\n") || "(주제 없음)"}`,
+				SEARCH_MAX_BYTES,
+			);
+		}
+		const header =
+			full === ranked.length
+				? `${full}개 중 ${hits.length}개 표시`
+				: `모든 단어 일치 ${full}개, 일부 일치 ${ranked.length - full}개 중 ${hits.length}개 표시`;
+		return truncateBytes(`${header}\n\n${hits.join("\n\n")}`, SEARCH_MAX_BYTES);
+	};
+	const text = render(limit);
+	return {
+		text,
+		returned: Math.min(limit, ranked.length),
+		legacyText: noLimit ? (limit === SEARCH_LEGACY_LIMIT ? text : render(SEARCH_LEGACY_LIMIT)) : null,
+	};
 }
 
 // ---------------------------------------------------------------- prompt block

@@ -19,7 +19,9 @@ import {
 	topK,
 	withFileLockSync,
 } from "./embedding.ts";
-import { type Lesson, type Note, SEARCH_MAX_BYTES, readNotes, searchLessons, searchLimit, searchTopic, show, truncateBytes } from "./lessons.ts";
+import {
+	type Lesson, type Note, type SearchAnswer, SEARCH_LEGACY_LIMIT, SEARCH_MAX_BYTES, readNotes, requestedSearchLimit, searchLessonsDetail, searchLimit, searchTopic, show, truncateBytes,
+} from "./lessons.ts";
 
 /** Lessons that are embedded inside a search; more than this are filled in the background. */
 export const INLINE_MAX = 16;
@@ -238,8 +240,21 @@ export async function searchLessonsSemantic(
 	q: { query: string; topic?: unknown; limit?: unknown },
 	opts: { child?: boolean } = {},
 ): Promise<string> {
-	if (!q.query.trim()) return searchLessons(dir, q);
-	const lexical = (reason: string) => truncateBytes(`${lexicalHead(reason)}\n\n${searchLessons(dir, q)}`, SEARCH_MAX_BYTES);
+	return (await searchLessonsSemanticDetail(dir, q, opts)).text;
+}
+
+/** `searchLessonsSemantic` with the result count and the answer the old default limit would have given (see `SearchAnswer`). */
+export async function searchLessonsSemanticDetail(
+	dir: string,
+	q: { query: string; topic?: unknown; limit?: unknown },
+	opts: { child?: boolean } = {},
+): Promise<SearchAnswer> {
+	if (!q.query.trim()) return searchLessonsDetail(dir, q);
+	const lexical = (reason: string): SearchAnswer => {
+		const r = searchLessonsDetail(dir, q);
+		const withHead = (t: string) => truncateBytes(`${lexicalHead(reason)}\n\n${t}`, SEARCH_MAX_BYTES);
+		return { text: withHead(r.text), returned: r.returned, legacyText: r.legacyText === null ? null : withHead(r.legacyText) };
+	};
 	try {
 		return await semanticAnswer(dir, q, opts, lexical);
 	} catch (e: any) {
@@ -251,8 +266,8 @@ async function semanticAnswer(
 	dir: string,
 	q: { query: string; topic?: unknown; limit?: unknown },
 	opts: { child?: boolean },
-	lexical: (reason: string) => string,
-): Promise<string> {
+	lexical: (reason: string) => SearchAnswer,
+): Promise<SearchAnswer> {
 	const t0 = Date.now();
 	const { config, invalid } = loadEmbeddingConfig();
 	if (invalid) return lexical(`임베딩 설정 파일을 쓸 수 없음: ${invalid}`);
@@ -298,7 +313,18 @@ async function semanticAnswer(
 		}
 	}
 	const limit = searchLimit(q.limit);
-	const top = topK(query.vectors[0], scoped.map((d) => vectors.get(d.key)!), limit);
-	const head = `검색 방식: 의미 검색 (${query.info.model}) · 교훈 ${scoped.length}개 중 ${top.length}개 표시`;
-	return truncateBytes(`${head}\n\n${top.map((t) => show(scoped[t.index].topic, scoped[t.index].lesson)).join("\n\n")}`, SEARCH_MAX_BYTES);
+	// One ranking serves both the answer and the old-default size: the best k are a prefix of the best 20.
+	const noLimit = requestedSearchLimit(q.limit) === null;
+	const ranked = topK(query.vectors[0], scoped.map((d) => vectors.get(d.key)!), noLimit ? Math.max(limit, SEARCH_LEGACY_LIMIT) : limit);
+	const render = (n: number) => {
+		const top = ranked.slice(0, n);
+		const head = `검색 방식: 의미 검색 (${query.info.model}) · 교훈 ${scoped.length}개 중 ${top.length}개 표시`;
+		return truncateBytes(`${head}\n\n${top.map((t) => show(scoped[t.index].topic, scoped[t.index].lesson)).join("\n\n")}`, SEARCH_MAX_BYTES);
+	};
+	const text = render(limit);
+	return {
+		text,
+		returned: Math.min(limit, ranked.length),
+		legacyText: noLimit ? (limit === SEARCH_LEGACY_LIMIT ? text : render(SEARCH_LEGACY_LIMIT)) : null,
+	};
 }
