@@ -36,7 +36,7 @@ export interface SearchEvent {
 	callId: string;
 	query: string;
 	topic?: string;
-	/** The call passed the text "null" (or similar) as the topic, which the tool takes as a topic named so. */
+	/** The call passed the text "null" (or similar) as the topic. Before the fix the tool took that as a topic of that name (no results); now it means no topic. */
 	nullTopic?: true;
 	limit?: number;
 	/** `unlabelled`: the answer has no `검색 방식:` first line (written before 0.14.0, or an empty query). */

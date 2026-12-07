@@ -19,7 +19,7 @@ import {
 	topK,
 	withFileLockSync,
 } from "./embedding.ts";
-import { type Lesson, type Note, SEARCH_MAX_BYTES, readNotes, searchLessons, searchLimit, show, truncateBytes } from "./lessons.ts";
+import { type Lesson, type Note, SEARCH_MAX_BYTES, readNotes, searchLessons, searchLimit, searchTopic, show, truncateBytes } from "./lessons.ts";
 
 /** Lessons that are embedded inside a search; more than this are filled in the background. */
 export const INLINE_MAX = 16;
@@ -235,7 +235,7 @@ const lexicalHead = (reason: string) => `검색 방식: 단어 검색 (이유: $
  */
 export async function searchLessonsSemantic(
 	dir: string,
-	q: { query: string; topic?: string; limit?: number },
+	q: { query: string; topic?: unknown; limit?: unknown },
 	opts: { child?: boolean } = {},
 ): Promise<string> {
 	if (!q.query.trim()) return searchLessons(dir, q);
@@ -249,7 +249,7 @@ export async function searchLessonsSemantic(
 
 async function semanticAnswer(
 	dir: string,
-	q: { query: string; topic?: string; limit?: number },
+	q: { query: string; topic?: unknown; limit?: unknown },
 	opts: { child?: boolean },
 	lexical: (reason: string) => string,
 ): Promise<string> {
@@ -261,7 +261,7 @@ async function semanticAnswer(
 	const query = await embedQueries([q.query], { deadlineMs: config.timeoutMs });
 	if (!query) return lexical(`임베딩 서버를 쓸 수 없음: ${embeddingStatusLine(embeddingStatus())}`);
 
-	const topic = q.topic?.trim().toLowerCase() || undefined;
+	const topic = searchTopic(q.topic);
 	const docs = lessonDocs(readNotes(dir), query.info);
 	const scoped = docs.filter((d) => !topic || d.topic === topic || d.topic.startsWith(`${topic}/`));
 	if (!scoped.length) return lexical("검색할 교훈이 없음");

@@ -536,3 +536,30 @@ test("wiring: only /autolearn status looks at the embedding server; other comman
 		s.stop();
 	}
 });
+
+test("semantic: topic null-like texts mean no topic on the semantic path, the word path and the empty-query listing", async () => {
+	seed();
+	const s = fakeServer();
+	const noTopic = ["null", "", "  ", "NULL", "undefined", "None"];
+	try {
+		useServer(s.url);
+		const q = "vehicle again";
+		const all = await searchLessonsSemantic(dir, { query: q });
+		expect(titles(all)).toHaveLength(4);
+		for (const topic of noTopic) expect(await searchLessonsSemantic(dir, { query: q, topic })).toBe(all);
+		for (const limit of ["null", "undefined"]) expect(await searchLessonsSemantic(dir, { query: q, limit })).toBe(all);
+		expect(titles(await searchLessonsSemantic(dir, { query: q, topic: "ios" })).sort()).toEqual(["signing", "simulator"]);
+		const list = await searchLessonsSemantic(dir, { query: "" });
+		for (const topic of noTopic) expect(await searchLessonsSemantic(dir, { query: "", topic })).toBe(list);
+		expect(await searchLessonsSemantic(dir, { query: "", topic: "ios" })).toContain("ios (2)");
+	} finally {
+		s.stop();
+	}
+	// word search (server off)
+	fs.writeFileSync(path.join(agentDir, "embedding.json"), JSON.stringify({ mode: "off" }));
+	resetEmbeddingState();
+	const lexical = await searchLessonsSemantic(dir, { query: "codesign" });
+	expect(titles(lexical)).toEqual(["signing"]);
+	for (const topic of noTopic) expect(await searchLessonsSemantic(dir, { query: "codesign", topic })).toBe(lexical);
+	expect(titles(await searchLessonsSemantic(dir, { query: "codesign", topic: "tools" }))).toEqual([]);
+});

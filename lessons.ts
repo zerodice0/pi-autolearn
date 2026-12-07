@@ -1664,11 +1664,28 @@ export function topicLine(t: TopicInfo, cap = MAX_DESCRIPTION): string {
 	return `- ${t.topic} (${t.count})${shown ? ` — ${shown}` : ""}`;
 }
 
-/** Number of results a search returns: the requested `limit` within 1..SEARCH_MAX_LIMIT, default SEARCH_DEFAULT_LIMIT. */
-export const searchLimit = (limit?: number) => Math.min(SEARCH_MAX_LIMIT, Math.max(1, Math.floor(limit ?? SEARCH_DEFAULT_LIMIT)));
+/**
+ * The topic a search is limited to, lowercased, or undefined for "no topic". Models often fill an omitted optional
+ * argument with the text "null", so a missing value, a blank string and the texts null, undefined and none
+ * (any case) all mean no topic.
+ */
+export function searchTopic(topic: unknown): string | undefined {
+	if (typeof topic !== "string") return undefined;
+	const t = topic.trim().toLowerCase();
+	return t && !["null", "undefined", "none"].includes(t) ? t : undefined;
+}
 
-export function searchLessons(dir: string, q: { query: string; topic?: string; limit?: number }): string {
-	const topic = q.topic?.trim().toLowerCase() || undefined;
+/**
+ * Number of results a search returns: the requested `limit` within 1..SEARCH_MAX_LIMIT, default SEARCH_DEFAULT_LIMIT.
+ * A limit that is not a finite number (a number written as text is accepted), such as the text "null", is the default.
+ */
+export const searchLimit = (limit?: unknown) => {
+	const n = typeof limit === "number" ? limit : typeof limit === "string" && limit.trim() ? Number(limit) : NaN;
+	return Math.min(SEARCH_MAX_LIMIT, Math.max(1, Math.floor(Number.isFinite(n) ? n : SEARCH_DEFAULT_LIMIT)));
+};
+
+export function searchLessons(dir: string, q: { query: string; topic?: unknown; limit?: unknown }): string {
+	const topic = searchTopic(q.topic);
 	const limit = searchLimit(q.limit);
 	const terms = [...new Set(q.query.toLowerCase().split(/\s+/).filter(Boolean))];
 	const notes = readNotes(dir, topic);

@@ -6,7 +6,7 @@ import * as path from "node:path";
 import {
 	DEFAULT_RULES, NOTE_WARN_BYTES, defaultVaultOf, TopicCache, auditLessons, buildPromptBlock, claimTidy, discoverVaults, findingKey,
 	parseConfig, parseNote, pendingFindings, prepareDirs, readTidyState, renderIndex, tidyDue, titleSimilarity,
-	checkDirs, isExclusive, isProjectTopic, listTopics, ownTopics, planGroup, planPrefixMigration, planRename, renameTopics, projectRoot, projectTopic, readNotes, recordLesson, resolveProject, searchLessons, serializeNote,
+	checkDirs, isExclusive, isProjectTopic, listTopics, ownTopics, planGroup, planPrefixMigration, planRename, renameTopics, projectRoot, projectTopic, readNotes, recordLesson, resolveProject, searchLessons, searchLimit, searchTopic, serializeNote,
 	replacedMeta, similarLessons, lessonTokens, setProjectChoice, updateConfig, vaultChoices, rebuildIndex, updateIndex, findConflictCopies, conflictLines, conflictWarning, notesSignature,
 } from "../lessons.ts";
 import type { Note, RecordInput } from "../lessons.ts";
@@ -1059,3 +1059,33 @@ test.failing("record: concurrent processes writing one topic keep every lesson",
 	const titles = readNotes(env.dir, add.topic)[0].lessons.map((l) => l.title);
 	expect(titles).toHaveLength(workers * each + 1);
 }, 60_000);
+
+const NO_TOPIC = ["null", "", "  ", "NULL", "undefined", "None", " Null\n"];
+
+test("search: a missing topic and the texts null, undefined, none or blank all mean no topic", () => {
+	const dir = fixture("search-no-topic");
+	writeTopic(dir, "git", "Git", [lesson("First", "shared word"), { title: "Second", meta: "2026-11-26 · app · host", body: "shared word" }]);
+	writeTopic(dir, "shell", "Shell", [lesson("Third", "shared word")]);
+	const all = searchLessons(dir, { query: "shared" });
+	expect(hits(all)).toHaveLength(3);
+	for (const topic of NO_TOPIC) expect(searchLessons(dir, { query: "shared", topic })).toBe(all);
+	expect(searchLessons(dir, { query: "shared", topic: undefined })).toBe(all);
+	expect(hits(searchLessons(dir, { query: "shared", topic: "git" }))).toHaveLength(2);
+	expect(hits(searchLessons(dir, { query: "shared", topic: " SHELL " }))).toEqual(["### shell › Third"]);
+	// an empty query lists the titles with a topic; without one it behaves as it does without a topic
+	const none = searchLessons(dir, { query: "" });
+	for (const topic of NO_TOPIC) expect(searchLessons(dir, { query: "", topic })).toBe(none);
+	expect(searchLessons(dir, { query: "", topic: "git" })).toStartWith("git (2)");
+	expect(searchLessons(dir, { query: "", topic: "nope" })).toBe('주제 "nope"가 없습니다.');
+});
+
+test("search: topic and limit normalisation", () => {
+	expect(searchTopic(" Git ")).toBe("git");
+	for (const t of [undefined, null, 5, ...NO_TOPIC]) expect(searchTopic(t)).toBeUndefined();
+	expect(searchLimit(undefined)).toBe(8);
+	for (const l of ["null", "", "  ", "undefined", null, NaN, Infinity, {}]) expect(searchLimit(l)).toBe(8);
+	expect(searchLimit(3)).toBe(3);
+	expect(searchLimit("3")).toBe(3);
+	expect(searchLimit(100)).toBe(20);
+	expect(searchLimit(0)).toBe(1);
+});

@@ -158,7 +158,8 @@ const SEARCH_DESC = `Search the lesson notes (topics/*.md in the lessons folder 
 The whitespace-separated words of \`query\` are matched case-insensitively against one lesson section and its topic's name/description. Lessons containing every word come first; lessons containing only some follow, ranked by how many and how rare the matched words are.
 Returns \`topic › title\`, the meta line and the body (default 8 results, max 20, output capped at 8KB). With no match, returns the topic list.
 When an embedding server is configured and answers, lessons are instead ranked by meaning (similarity to the whole query), and the first line of the result says which method ran; otherwise the word match above is used.
-An empty \`query\` with \`topic\` lists every title in that topic with its date.`;
+An empty \`query\` with \`topic\` lists every title in that topic with its date.
+Omit \`topic\` and \`limit\` when you do not set them; never pass the text \"null\".`;
 
 const RECORD_DESC = `Record a reusable lesson in this project's vault (no user approval needed).
 - add: append a lesson to topics/<topic>.md. Fails if the title already exists (case-insensitive). Also refuses, listing them, when lessons in any topic share its distinctive words (a similar title lowers the bar): then update one of them with replace, or call add again with \`force: true\` if yours is a different lesson. A new topic requires \`description\` (<=120 chars).
@@ -734,8 +735,8 @@ export default function autolearn(pi: ExtensionAPI) {
 		defaultActive: false,
 		parameters: Type.Object({
 			query: Type.String({ description: "space-separated words; lessons with every word come first" }),
-			topic: Type.Optional(Type.String({ description: "limit to one topic" })),
-			limit: Type.Optional(Type.Number({ description: "max results (default 8, max 20)" })),
+			topic: Type.Optional(Type.String({ description: "limit to one topic; omit to search all topics (never the text \"null\")" })),
+			limit: Type.Optional(Type.Number({ description: "max results (default 8, max 20); omit for the default" })),
 		}),
 		async execute(_id, p) {
 			const t = target();

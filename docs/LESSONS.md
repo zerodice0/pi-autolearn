@@ -124,6 +124,7 @@ vault는 다음 위치에서 찾는다. vault 이름은 경로의 마지막 디�
 
 - `lesson_search { query, topic?, limit? }`
   - 교훈 폴더의 `topics/*.md`와 `topics/<group>/*.md`만 읽는다.
+  - `topic`을 생략하거나 빈 문자열·공백만 있는 문자열, 또는 `null`·`undefined`·`none`(대소문자 무시)이면 주제를 제한하지 않는다. 모델이 생략한 인자를 문자열 `"null"`로 채우는 일이 잦아서다(단어 검색, 의미 검색, 검색어 없는 제목 목록 모두 같다). `limit`이 숫자가 아니면 기본값(8)을 쓴다. 도구 설명도 인자를 생략하고 `"null"`을 넘기지 말라고 안내한다.
   - `topic`에 그룹 이름을 주면 그 이름의 노트와 그룹 안의 모든 하위 주제를 찾는다.
   - query를 공백으로 나누고(같은 단어는 한 번만 센다), 대소문자를 무시하고 각 단어가 한 교훈 절(제목·메타·본문)이나 그 주제의 이름·description에 들어 있는지 본다.
   - 모든 단어가 들어 있는 교훈을 먼저 보여 준다. 일부 단어만 들어 있는 교훈은 그 뒤에 `--- 일부 단어만 일치 ---` 줄을 두고 보여 준다. 기존 교훈과 다른 표현으로 찾아도 결과에 나오게 하려는 것이다.
@@ -415,7 +416,7 @@ lessons/AUTOLEARN.md
 
 - 입력: 이 기기의 세션 폴더, `--hosts a,b`(ssh), `--dir [이름=]<경로>`(이미 있는 세션 폴더). 기기마다 원격에서 `bash -s`로 스크립트를 돌려 `"toolName"` 또는 `"name"`이 `lesson_search`인 줄이 든 `.jsonl`만 tar+gzip으로 보낸다(도구 목록만 적힌 세션은 보내지 않는다). ssh는 `BatchMode=yes`, `ConnectTimeout=8`, 전달 끔이고, 기기당 제한 시간(기본 15분)과 내려받기 크기 제한(기본 600MB)이 있다. 닿지 않거나 제한을 넘은 기기는 건너뛰고 이유를 `hosts.json`에 적는다.
 - 이벤트는 세션 줄 순서대로 `toolCall`(이름 `lesson_search`)과 같은 `toolCallId`의 `toolResult`를 짝지어 만든다. 결과가 없는 호출은 버린다. 같은 기기의 같은 `toolCallId`가 여러 세션 파일에 있으면(분기한 세션) 하나만 둔다.
-- 필드: `host`, `session`(세션 폴더 기준 상대 경로), `cwd`(세션 머리말), `ts`, `callId`, `query`, `topic`, `limit`, `method`, `model`, `reason`, `latencyMs`, `isError`, `results`(주제, 제목, 본문 앞 1000자), `laterSearches`, `next`. `topic`이 문자열 `"null"` 같은 값이면 `topic`을 비우고 `nullTopic: true`를 둔다(도구는 이 값을 그 이름의 주제로 읽으므로 항상 빈 결과가 나온다).
+- 필드: `host`, `session`(세션 폴더 기준 상대 경로), `cwd`(세션 머리말), `ts`, `callId`, `query`, `topic`, `limit`, `method`, `model`, `reason`, `latencyMs`, `isError`, `results`(주제, 제목, 본문 앞 1000자), `laterSearches`, `next`. `topic`이 문자열 `"null"` 같은 값이면 `topic`을 비우고 `nullTopic: true`를 둔다(도구는 이 수정 전에는 이 값을 그 이름의 주제로 읽어 항상 빈 결과를 냈고, 지금은 주제 없음으로 읽는다. 이 지표는 모델이 그 값을 넘기는 빈도를 잰다).
 - `method`: 첫 줄이 `검색 방식: 의미 검색 (...)`이면 `semantic`, `검색 방식: 단어 검색 (이유: ...)`이면 `lexical`(이유는 `reason`), 그 줄이 없으면 `unlabelled`다. `unlabelled`는 0.14.0 이전의 답이며, 0.14.0 이후의 빈 검색어 호출(제목 목록)도 여기에 들어간다. 이전/이후는 이 값으로 나눈다.
 - `latencyMs`: `toolResult`에 `durationMs`가 있으면 그 값, 없으면 결과 시각에서 호출한 어시스턴트 메시지의 시각을 뺀 값이다.
 - `next`: 호출한 메시지 다음의 어시스턴트 메시지부터 다음 사용자 메시지까지의 글(`text`)과 도구 호출(`toolCall`, 인자는 JSON)이다. 생각(thinking)은 넣지 않는다. 항목은 4000자, 이벤트당 200개로 자른다. 같은 메시지에서 함께 부른 도구는 넣지 않는다. `laterSearches`는 자르기 전에 센 뒤 이어진 `lesson_search` 호출 수다.
