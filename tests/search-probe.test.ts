@@ -1,7 +1,7 @@
 // scripts/search-probe: event extraction from session logs, re-query and usage signals, sampling,
 // the blind judge prompt and its verdict, and the collect/report commands on synthetic sessions.
 import { test, expect } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,20 +14,22 @@ import {
 	extractEvents,
 	formatReport,
 	formatVerdicts,
-	groupOf,
+	groupsOf,
 	judgeWithRetry,
 	parseJudge,
 	parseMethod,
 	parseResults,
 	percentile,
 	pickSample,
+	redact,
 	reasonKey,
 	requeried,
 	shuffled,
 	usage,
 	wilson,
 } from "../scripts/search-probe-core.ts";
-import { MENTIONS_SEARCH, parseArgs, remoteScript } from "../scripts/search-probe.ts";
+import { searchTopic } from "../lessons.ts";
+import { MENTIONS_SEARCH, parseArgs, parseSince, remoteScript } from "../scripts/search-probe.ts";
 
 const script = path.resolve(import.meta.dir, "..", "scripts", "search-probe.ts");
 
@@ -168,6 +170,36 @@ test("dedupeEvents drops the calls a forked session repeats", () => {
 	const { kept, dropped } = dedupeEvents([...a, ...b, ...c]);
 	expect(dropped).toBe(1);
 	expect(kept.map((e) => e.session)).toEqual(["s1", "s3"]);
+	// The same call id with another time or query (ids restart per session) is another call.
+	const other = extractEvents(session(header(), assistant(5, [call("c1", { query: "q" })]), result(6, "c1", OLD(L1))), { host: "h", session: "s4" });
+	const other2 = extractEvents(session(header(), assistant(1, [call("c1", { query: "q2" })]), result(2, "c1", OLD(L1))), { host: "h", session: "s5" });
+	expect(dedupeEvents([...a, ...other, ...other2]).dropped).toBe(0);
+});
+
+test("redact masks token shapes, secret-named values and keys but keeps ordinary text", () => {
+	const fake = {
+		sk: `sk-${"a1".repeat(15)}`,
+		gh: `ghp_${"A1".repeat(15)}`,
+		aws: `AKIA${"ABCD1234".repeat(2)}`,
+		jwt: `eyJ${"abcdefgh"}.eyJ${"abcdefgh"}.${"sig12345"}`,
+		long: `${"Ab3".repeat(14)}`,
+	};
+	const text = JSON.stringify({
+		command: `curl -H "Authorization: Bearer ${fake.jwt}" https://u:hunter22@host/x?api_key=${fake.sk} && echo ${fake.gh} ${fake.aws} ${fake.long}`,
+		env: { DB_PASSWORD: "correct-horse", note: "token: abcdef123456" },
+		file: "-----BEGIN RSA PRIVATE KEY-----\nMIIEabc\n-----END RSA PRIVATE KEY-----",
+	});
+	const out = redact(text);
+	for (const v of [...Object.values(fake), "hunter22", "correct-horse", "abcdef123456", "MIIEabc"]) expect(out).not.toContain(v);
+	expect(out).toContain("[REDACTED]");
+	expect(out).toContain("https://u:[REDACTED]@host");
+	const plain = "git rebase origin/main; 규칙대로 머지 전에 rebase를 먼저 한다 /Users/x/project/src/index.ts";
+	expect(redact(plain)).toBe(plain);
+	// The collected window is redacted before it is cut and stored.
+	const log = session(header(), assistant(1, [call("c1", { query: "q" })]), result(2, "c1", OLD(L1)), assistant(3, [call("c2", { command: `export API_KEY=${fake.sk}` }, "bash")]));
+	const [e] = extractEvents(log, { host: "h", session: "s" });
+	expect(JSON.stringify(e)).not.toContain(fake.sk);
+	expect(e.next[0].text).toContain("[REDACTED]");
 });
 
 test("MENTIONS_SEARCH needs a call or a result of the tool, not the tool list", () => {
@@ -211,9 +243,54 @@ test("controlUsage pairs each call with another call's answer", () => {
 	expect(controlUsage([a], 1)).toEqual({ used: 0, n: 0 });
 });
 
-test("groupOf, percentile and wilson", () => {
-	expect(groupOf(mk({ method: "unlabelled" }))).toBe("before");
-	expect(groupOf(mk({ method: "semantic" }))).toBe("after");
+test("groupsOf splits per host at the first labelled answer and leaves errors and no-vault answers out", () => {
+	const old = mk({ callId: "1", ts: t(1) });
+	const first = mk({ callId: "2", ts: t(10), method: "semantic" });
+	const emptyQueryList = mk({ callId: "3", ts: t(20), query: "" });
+	const noVault = mk({ callId: "4", ts: t(30), noVault: true });
+	const err = mk({ callId: "5", ts: t(40), isError: true });
+	const lateOld = mk({ callId: "6", ts: t(50) });
+	const noTime = mk({ callId: "7", ts: "" });
+	const otherHostOld = mk({ callId: "8", host: "h2", ts: t(60) });
+	const otherHostOlder = mk({ callId: "9", host: "h2", ts: t(5) });
+	const g = groupsOf([old, first, emptyQueryList, noVault, err, lateOld, noTime, otherHostOld, otherHostOlder]);
+	expect([old, first, emptyQueryList, noVault, err, lateOld, noTime].map(g)).toEqual(["before", "after", "after", "other", "other", "after", "other"]);
+	// A host with no labelled answer is all "before", even when it comes after another host's switch.
+	expect([otherHostOld, otherHostOlder].map(g)).toEqual(["before", "before"]);
+	// A labelled error does not set the switch time.
+	const g2 = groupsOf([mk({ ts: t(1) }), mk({ ts: t(2), method: "semantic", isError: true })]);
+	expect(g2(mk({ ts: t(3) }))).toBe("before");
+});
+
+test("extractEvents flags the no-vault answer, reads a lexical reason with a newline and keeps errors as unlabelled", () => {
+	const log = session(
+		header(),
+		assistant(1, [call("c1", { query: "x" })]),
+		result(2, "c1", "아직 기록된 교훈이 없습니다."),
+		assistant(3, [call("c2", { query: "y" })]),
+		result(4, "c2", `검색 방식: 단어 검색 (이유: 서버 오류:\n연결 거부)\n\n${OLD(L1)}`),
+		assistant(5, [call("c3", { query: "z" })]),
+		result(6, "c3", "boom", { isError: true }),
+	);
+	const [nv, lex, err] = extractEvents(log, { host: "h", session: "s" });
+	expect([nv.noVault, nv.method]).toEqual([true, "unlabelled"]);
+	expect([lex.method, lex.reason, lex.results.length, lex.noVault]).toEqual(["lexical", "서버 오류:\n연결 거부", 1, undefined]);
+	expect([err.isError, err.method, err.noVault]).toEqual([true, "unlabelled", undefined]);
+	expect(groupsOf([nv, lex, err])(lex)).toBe("after");
+	expect(groupsOf([nv, lex, err])(nv)).toBe("other");
+	expect(groupsOf([nv, lex, err])(err)).toBe("other");
+});
+
+test("the topic reads like lesson_search: nil is a topic, null/none/undefined are not", () => {
+	const log = (topic: string) => session(header(), assistant(1, [call("c1", { query: "q", topic })]), result(2, "c1", OLD(L1)));
+	const ev = (topic: string) => extractEvents(log(topic), { host: "h", session: "s" })[0];
+	for (const tp of ["null", "None", " UNDEFINED "]) expect([ev(tp).topic, ev(tp).nullTopic]).toEqual([undefined, true]);
+	expect([ev("nil").topic, ev("nil").nullTopic]).toEqual(["nil", undefined]);
+	expect(searchTopic("nil")).toBe("nil");
+	expect([ev("Git").topic, ev("").nullTopic]).toEqual(["git", undefined]);
+});
+
+test("percentile and wilson", () => {
 	expect(percentile([5, 1, 3, 2, 4], 50)).toBe(3);
 	expect(percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 95)).toBe(10);
 	expect(percentile([], 50)).toBeUndefined();
@@ -232,6 +309,7 @@ test("formatReport states the signal limits, event counts per side and the fallb
 	expect(text).toContain("hosts skipped: gone (timed out)");
 	expect(text).toContain("WEAK signal");
 	expect(text).toContain("before 0.14.0 = 2, after = 2");
+	expect(text).toContain("optimistic");
 	expect(text).toContain("fallback reason: 임베딩 서버를 쓸 수 없음: 1");
 	expect(text).toContain("latency semantic: p50 120 ms");
 	expect(text).toContain('topic passed as the text "null"');
@@ -328,10 +406,13 @@ test("parseArgs reads repeated options and flags; remoteScript refuses shell cha
 	expect(a.flags.has("no-local")).toBe(true);
 	expect(() => parseArgs(["collect", "--hosts"])).toThrow();
 	expect(() => remoteScript("/x; rm -rf /", undefined)).toThrow();
-	expect(() => remoteScript(undefined, "1' ; x")).toThrow();
-	const s = remoteScript(undefined, "2026-11-01");
+	expect(() => remoteScript(undefined, Number.NaN)).toThrow();
+	const s = remoteScript(undefined, Date.UTC(2026, 10, 1, 0, 0, 0));
 	expect(s).toContain("PI_CODING_AGENT_DIR");
-	expect(s).toContain("-newermt '2026-11-01'");
+	expect(s).toContain("-newermt '2026-11-01 00:00:00 +0000'");
+	expect(s).toContain("grep -l --null -E");
+	expect(s).not.toContain("-lZE");
+	expect(s).toContain("/dev/null");
 	expect(remoteScript("~/.pi/agent", undefined)).toContain('"$HOME/.pi/agent"');
 });
 
@@ -371,4 +452,143 @@ test("collect then report on synthetic session folders, and the output folder ma
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true });
 	}
+});
+
+test("parseSince needs an explicit offset and the remote script sends it in UTC", () => {
+	expect(parseSince("2026-11-01T00:00:00Z")).toBe(Date.UTC(2026, 10, 1));
+	expect(parseSince("2026-11-01T09:00:00+09:00")).toBe(Date.UTC(2026, 10, 1));
+	expect(parseSince("2026-11-01T00:00-05:00")).toBe(Date.UTC(2026, 10, 1, 5));
+	for (const bare of ["2026-11-01", "2026-11-01T12:00:00", "2026-11-01 00:00:00Z", "yesterday", "2026-13-01T00:00:00Z", "1' ; x"]) expect(() => parseSince(bare)).toThrow(/explicit time zone/);
+	expect(remoteScript(undefined, parseSince("2026-11-01T09:00:00+09:00"))).toContain("-newermt '2026-11-01 00:00:00 +0000'");
+});
+
+// ---------------------------------------------------------------- the remote script, run for real
+
+const fakeAgentDir = (root: string, files: Record<string, string>, mtimes: Record<string, Date> = {}) => {
+	const agent = path.join(root, "agent");
+	for (const [name, body] of Object.entries(files)) {
+		const f = path.join(agent, "sessions", name);
+		fs.mkdirSync(path.dirname(f), { recursive: true });
+		fs.writeFileSync(f, body);
+		if (mtimes[name]) fs.utimesSync(f, mtimes[name], mtimes[name]);
+	}
+	fs.mkdirSync(path.join(agent, "sessions"), { recursive: true });
+	return agent;
+};
+
+/** Run the script text that ssh would feed to `bash -s`, with the given agent dir; returns exit status and the tar listing. */
+const runRemote = (agent: string, since?: number) => {
+	const r = spawnSync("bash", ["-s"], { input: remoteScript(undefined, since), env: { ...process.env, PI_CODING_AGENT_DIR: agent } });
+	let listing: string[] = [];
+	if (r.stdout.length) {
+		const l = spawnSync("tar", ["-tzf", "-"], { input: r.stdout, encoding: "utf8" });
+		listing = l.stdout.split("\n").filter(Boolean).map((x) => x.replace(/^\.\//, "")).sort();
+	}
+	return { status: r.status, listing, stderr: r.stderr.toString() };
+};
+
+test("the remote script sends only matching files, and sends nothing, with exit 0, when nothing matches or find is empty", () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "probe-remote-"));
+	try {
+		const hit = session(header(), assistant(1, [call("c1", { query: "q" })]), result(2, "c1", OLD(L1)));
+		const toolList = line({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "tools: lesson_search" }] } });
+		// No session file at all: find is empty (GNU xargs would run grep on stdin without the /dev/null guard).
+		const empty = runRemote(fakeAgentDir(path.join(root, "a"), {}));
+		expect([empty.status, empty.listing, empty.stderr]).toEqual([0, [], ""]);
+		// Files, none naming the tool.
+		const none = runRemote(fakeAgentDir(path.join(root, "b"), { "--p--/x.jsonl": session(header(), user(1)), "--p--/y.jsonl": toolList }));
+		expect([none.status, none.listing]).toEqual([0, []]);
+		// A mix, with a path holding a space.
+		const mixed = runRemote(fakeAgentDir(path.join(root, "c"), { "--p--/hit.jsonl": hit, "--p q--/hit 2.jsonl": hit, "--p--/miss.jsonl": session(header()) }));
+		expect([mixed.status, mixed.listing.filter((x) => x.endsWith(".jsonl"))]).toEqual([0, ["--p q--/hit 2.jsonl", "--p--/hit.jsonl"]]);
+		// --since: only files modified after it.
+		const old = new Date(Date.UTC(2026, 9, 1));
+		const fresh = new Date(Date.UTC(2026, 10, 15));
+		const since = runRemote(fakeAgentDir(path.join(root, "d"), { "old.jsonl": hit, "new.jsonl": hit }, { "old.jsonl": old, "new.jsonl": fresh }), parseSince("2026-11-01T00:00:00Z"));
+		expect([since.status, since.listing]).toEqual([0, ["new.jsonl"]]);
+		// A host with no sessions folder still fails clearly.
+		const missing = spawnSync("bash", ["-s"], { input: remoteScript(undefined, undefined), env: { ...process.env, PI_CODING_AGENT_DIR: path.join(root, "nowhere") }, encoding: "utf8" });
+		expect(missing.status).toBe(3);
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+const fakeSsh = (dir: string, body: string) => {
+	const bin = path.join(dir, "bin");
+	fs.mkdirSync(bin, { recursive: true });
+	fs.writeFileSync(path.join(bin, "ssh"), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+	return bin;
+};
+
+test("collect over a fake ssh that runs the script locally: a host with no matches reports 0 calls, not skipped; the scratch folder is gone", () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "probe-ssh-"));
+	try {
+		const hit = session(header(), assistant(1, [call("c1", { query: "q" })]), result(2, "c1", OLD(L1)));
+		const bin = fakeSsh(root, "exec bash -s");
+		const out = path.join(root, "out");
+		const run = (agent: string) =>
+			spawnSync("bun", [script, "collect", "--out", out, "--no-local", "--hosts", "box"], { encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, PI_CODING_AGENT_DIR: agent } });
+		const none = run(fakeAgentDir(path.join(root, "a"), {}));
+		expect(none.status).toBe(0);
+		expect(none.stdout).toContain("box: 0 calls from 0 session files");
+		expect(none.stdout).not.toContain("SKIPPED");
+		const some = run(fakeAgentDir(path.join(root, "b"), { "--p--/hit.jsonl": hit }));
+		expect(some.stdout).toContain("box: 1 calls from 1 session files");
+		expect(fs.existsSync(path.join(out, "tmp-sessions"))).toBe(false);
+		expect(fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("search-probe-"))).toEqual([]);
+		// --since without an offset is refused before anything is read.
+		const bare = spawnSync("bun", [script, "collect", "--out", out, "--no-local", "--since", "2026-11-01"], { encoding: "utf8" });
+		expect(bare.status).toBe(1);
+		expect(bare.stderr).toContain("explicit time zone");
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("SIGTERM during a download removes the unpacked-sessions folder and stops with 143", async () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "probe-sig-"));
+	try {
+		const bin = fakeSsh(root, "exec sleep 60");
+		const out = path.join(root, "out");
+		// A stale scratch folder from an earlier killed run is cleared at the start.
+		fs.mkdirSync(path.join(out, "tmp-sessions", "host-stale"), { recursive: true });
+		const child = spawn("bun", [script, "collect", "--out", out, "--no-local", "--hosts", "box"], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, stdio: "ignore" });
+		const exited = new Promise<number | null>((res) => child.on("close", (code) => res(code)));
+		const deadline = Date.now() + 15_000;
+		const hostDir = () => (fs.existsSync(path.join(out, "tmp-sessions")) ? fs.readdirSync(path.join(out, "tmp-sessions")).filter((n) => n.startsWith("host-") && n !== "host-stale") : []);
+		while (!hostDir().length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+		expect(hostDir().length).toBe(1);
+		expect(fs.existsSync(path.join(out, "tmp-sessions", "host-stale"))).toBe(false);
+		child.kill("SIGTERM");
+		expect(await exited).toBe(143);
+		expect(fs.existsSync(path.join(out, "tmp-sessions"))).toBe(false);
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+}, 30_000);
+
+test("replay needs --judge-model and has no default model", () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "probe-judge-"));
+	try {
+		const r = spawnSync("bun", [script, "replay", "--out", path.join(root, "out")], { encoding: "utf8" });
+		expect(r.status).toBe(1);
+		expect(r.stderr).toContain("--judge-model");
+		expect(fs.existsSync(path.join(root, "out"))).toBe(false);
+		const help = spawnSync("bun", [script, "help"], { encoding: "utf8" }).stdout;
+		expect(help).toContain("REQUIRED");
+		expect(help).not.toContain("claude-sonnet");
+		expect(fs.readFileSync(script, "utf8")).not.toContain("claude-sonnet");
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("formatVerdicts prints the list-A pick rate and says the intervals are optimistic", () => {
+	const j = (verdict: any, aIs: any) => ({ verdict, reason: "", aIs });
+	const text = formatVerdicts([j("semantic", "semantic"), j("lexical", "semantic"), j("semantic", "semantic"), j("tie", "lexical"), j("both-miss", "lexical"), { verdict: "identical" as const, reason: "" }]);
+	expect(text).toContain("judge picked list A (position-bias check, about 50% expected): 66.7% (2/3");
+	expect(text).toContain("optimistic");
+	// With no judgement that names its list A there is no such line.
+	expect(formatVerdicts([{ verdict: "tie", reason: "" }])).not.toContain("list A");
 });

@@ -23,7 +23,7 @@ import {
 	extractEvents,
 	formatReport,
 	formatVerdicts,
-	groupOf,
+	groupsOf,
 	hasQuery,
 	judgeWithRetry,
 	parseResults,
@@ -82,7 +82,7 @@ collect
   --local-name <name>  host label of this machine (default "local")
   --agent-dir <dir>    this machine's agent dir (default $PI_CODING_AGENT_DIR or ~/.pi/agent)
   --remote-agent-dir <dir>  agent dir on the ssh hosts (default ~/.pi/agent there)
-  --since <date>       only session files modified since then (e.g. 2026-11-01)
+  --since <time>       only session files modified after then; needs an explicit offset: 2026-11-01T00:00:00Z or 2026-11-01T09:00:00+09:00
   --ssh-timeout-ms <n> per host (default 900000)   --max-mb <n>  per host download limit (default 600)
 
 report
@@ -90,7 +90,7 @@ report
 
 replay
   --sample <n>         queries to judge (default 100)   --seed <n>  sampling seed (default 1)
-  --judge-model <id>   judge model for \`pi --model\` (default anthropic/claude-sonnet-5-5)
+  --judge-model <id>   REQUIRED: judge model for \`pi --model\`, as <provider/model>
   --pi-bin <path>      pi command (default pi)   --judge-timeout-ms <n>  per call (default 180000)
   --concurrency <n>    judge calls at a time (default 2)
   --config <file>      autolearn.json used to find each query's vault (default <agent-dir>/autolearn.json)
@@ -109,6 +109,18 @@ function outDir(a: Args): string {
 	if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) throw new Error(`--out ${dir} is inside the repository; the data holds private queries`);
 	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 	return dir;
+}
+
+/**
+ * `--since` as epoch milliseconds. The time needs an explicit offset or Z: the local read and the remote `find` would
+ * otherwise take a bare date in different time zones (UTC here, the host's local time there).
+ */
+export function parseSince(v: string): number {
+	const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(Z|[+-]\d{2}:\d{2})$/.exec(v.trim());
+	const t = m ? Date.parse(`${m[1]}T${m[2]}${m[3]}`) : NaN;
+	if (!Number.isFinite(t))
+		throw new Error(`--since "${v}" needs an explicit time zone, e.g. 2026-11-01T00:00:00Z or 2026-11-01T09:00:00+09:00 (a date without an offset is read in a different zone on each host)`);
+	return t;
 }
 
 const agentDirOf = (a: Args) => path.resolve(opt(a, "agent-dir") ?? process.env.PI_CODING_AGENT_DIR ?? path.join(os.homedir(), ".pi", "agent"));
@@ -166,24 +178,32 @@ function readSessionsDir(root: string, host: string, since?: number): { events: 
 const SSH_OPTS = ["-T", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no"];
 
 /** Remote side: tar+gzip only the session files that name the tool, so unrelated sessions are never sent. */
-export function remoteScript(remoteAgentDir: string | undefined, since: string | undefined): string {
-	if (since !== undefined && !/^[0-9T:+.Z -]+$/.test(since)) throw new Error("--since must look like 2026-11-01 or 2026-11-01T12:00:00");
+export function remoteScript(remoteAgentDir: string | undefined, sinceMs: number | undefined): string {
+	if (sinceMs !== undefined && !Number.isFinite(sinceMs)) throw new Error("--since is not a time");
+	// Both GNU and BSD find read "YYYY-MM-DD HH:MM:SS +0000" (BSD find reads neither "Z" nor "@epoch"), so the time goes out in UTC.
+	const since = sinceMs === undefined ? undefined : `${new Date(sinceMs).toISOString().slice(0, 19).replace("T", " ")} +0000`;
 	if (remoteAgentDir !== undefined && !/^[A-Za-z0-9_./~-]+$/.test(remoteAgentDir)) throw new Error("--remote-agent-dir has characters this script does not pass to a shell");
 	const base = remoteAgentDir ? (remoteAgentDir.startsWith("~/") ? `"$HOME/${remoteAgentDir.slice(2)}"` : `"${remoteAgentDir}"`) : '"${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"';
 	return [
 		"set -u",
 		`cd ${base}/sessions 2>/dev/null || { echo "no sessions folder" >&2; exit 3; }`,
 		`list=$(mktemp) && trap 'rm -f "$list"' EXIT`,
-		`find . -name '*.jsonl' ${since ? `-newermt '${since}' ` : ""}-print0 | xargs -0 grep -lZE '"(toolName|name)": ?"lesson_search"' > "$list" 2>/dev/null`,
+		// "--null" (not -Z, which means decompress on BSD grep); "/dev/null" keeps GNU xargs from running grep on stdin when find
+		// finds nothing; xargs exits 123 when some file has no match, which is not an error here.
+		`find . -name '*.jsonl' ${since ? `-newermt '${since}' ` : ""}-print0 | xargs -0 grep -l --null -E '"(toolName|name)": ?"lesson_search"' /dev/null > "$list" 2>/dev/null || true`,
 		`[ -s "$list" ] || exit 0`,
 		`tar -czf - --null -T "$list"`,
 	].join("\n");
 }
 
+/** ssh children still running, so a signal can stop them. */
+const liveChildren = new Set<ReturnType<typeof spawn>>();
+
 function fetchHost(host: string, script: string, dest: string, timeoutMs: number, maxBytes: number): Promise<{ ok: true; bytes: number } | { ok: false; reason: string }> {
 	return new Promise((resolve) => {
 		const out = fs.createWriteStream(dest);
 		const child = spawn("ssh", [...SSH_OPTS.filter((o) => o !== "-n"), "--", host, "bash -s"], { stdio: ["pipe", "pipe", "pipe"] });
+		liveChildren.add(child);
 		let bytes = 0;
 		let err = "";
 		let failure = "";
@@ -204,6 +224,7 @@ function fetchHost(host: string, script: string, dest: string, timeoutMs: number
 		child.stdin.end(script);
 		child.on("error", (e) => stop(`cannot run ssh: ${e.message}`));
 		child.on("close", (code) => {
+			liveChildren.delete(child);
 			clearTimeout(timer);
 			out.end(() => {
 				if (failure) resolve({ ok: false, reason: failure });
@@ -214,12 +235,12 @@ function fetchHost(host: string, script: string, dest: string, timeoutMs: number
 	});
 }
 
-async function collectRemote(host: string, a: Args): Promise<{ events: SearchEvent[]; summary: HostSummary }> {
-	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "search-probe-"));
+async function collectRemote(host: string, a: Args, scratch: string, since?: number): Promise<{ events: SearchEvent[]; summary: HostSummary }> {
+	const tmp = fs.mkdtempSync(path.join(scratch, "host-"));
 	const skip = (reason: string) => ({ events: [], summary: { host, status: "skipped" as const, reason, files: 0, events: 0 } });
 	try {
 		const archive = path.join(tmp, "sessions.tgz");
-		const r = await fetchHost(host, remoteScript(opt(a, "remote-agent-dir"), opt(a, "since")), archive, num(a, "ssh-timeout-ms", 900_000), num(a, "max-mb", 600) * 1e6);
+		const r = await fetchHost(host, remoteScript(opt(a, "remote-agent-dir"), since), archive, num(a, "ssh-timeout-ms", 900_000), num(a, "max-mb", 600) * 1e6);
 		if (!r.ok) return skip(r.reason);
 		const root = path.join(tmp, "sessions");
 		fs.mkdirSync(root);
@@ -235,10 +256,33 @@ async function collectRemote(host: string, a: Args): Promise<{ events: SearchEve
 
 // ---------------------------------------------------------------- collect
 
+/** Where downloaded sessions are unpacked: inside the data folder (private, 0700), cleared at the start and the end of collect and on SIGINT/SIGTERM. */
+const SCRATCH = "tmp-sessions";
+
 async function collect(a: Args): Promise<void> {
+	const since = opt(a, "since") ? parseSince(opt(a, "since")!) : undefined;
 	const out = outDir(a);
-	const since = opt(a, "since") ? Date.parse(opt(a, "since")!) : undefined;
-	if (since !== undefined && !Number.isFinite(since)) throw new Error("--since is not a date");
+	const scratch = path.join(out, SCRATCH);
+	const clean = () => fs.rmSync(scratch, { recursive: true, force: true });
+	const onSignal = (sig: NodeJS.Signals) => {
+		for (const c of liveChildren) c.kill("SIGKILL");
+		clean();
+		process.exit(sig === "SIGINT" ? 130 : 143);
+	};
+	process.on("SIGINT", onSignal);
+	process.on("SIGTERM", onSignal);
+	clean();
+	fs.mkdirSync(scratch, { recursive: true, mode: 0o700 });
+	try {
+		await collectInto(a, out, scratch, since);
+	} finally {
+		clean();
+		process.off("SIGINT", onSignal);
+		process.off("SIGTERM", onSignal);
+	}
+}
+
+async function collectInto(a: Args, out: string, scratch: string, since: number | undefined): Promise<void> {
 	const all: SearchEvent[] = [];
 	const summaries: HostSummary[] = [];
 	const add = (host: string, events: SearchEvent[], files: number) => {
@@ -261,7 +305,7 @@ async function collect(a: Args): Promise<void> {
 	const hosts = (opt(a, "hosts") ?? "").split(",").map((h) => h.trim()).filter(Boolean);
 	for (const host of hosts) {
 		process.stderr.write(`collecting from ${host} ...\n`);
-		const r = await collectRemote(host, a);
+		const r = await collectRemote(host, a, scratch, since);
 		all.push(...r.events);
 		summaries.push(r.summary);
 		if (r.summary.status === "skipped") process.stderr.write(`  skipped ${host}: ${r.summary.reason}\n`);
@@ -346,11 +390,12 @@ async function pool<T, R>(items: T[], size: number, fn: (x: T, i: number) => Pro
 const sameTitles = (x: LessonRef[], y: LessonRef[]) => x.length === y.length && x.every((l, i) => l.topic === y[i].topic && l.title === y[i].title);
 
 async function replay(a: Args): Promise<void> {
+	const model = opt(a, "judge-model");
+	if (!model) throw new Error("replay needs --judge-model <provider/model> (there is no default: the judge costs tokens, so name it)");
 	const out = outDir(a);
 	const realAgent = agentDirOf(a);
 	const n = num(a, "sample", 100);
 	const seed = num(a, "seed", 1);
-	const model = opt(a, "judge-model") ?? "anthropic/claude-sonnet-5-5";
 	const piBin = opt(a, "pi-bin") ?? "pi";
 	const judgeTimeout = num(a, "judge-timeout-ms", 180_000);
 	// The judge only reads pi's auth and model settings, so it runs against the real agent dir (a no-session print run).
@@ -392,7 +437,9 @@ async function replay(a: Args): Promise<void> {
 		return r;
 	};
 
-	const pool0 = loadEvents(out).filter((e) => groupOf(e) === "before" && hasQuery(e) && !e.isError);
+	const all = loadEvents(out);
+	const group = groupsOf(all);
+	const pool0 = all.filter((e) => group(e) === "before" && hasQuery(e) && !e.isError);
 	const accept = (e: SearchEvent) => {
 		const v = vaultOf(e);
 		return typeof v === "string" ? v : undefined;

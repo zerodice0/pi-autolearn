@@ -77,7 +77,7 @@ export function parseConfig(raw: unknown): Config {
 	if (isObj(r.projectTopics))
 		for (const [k, v] of Object.entries(r.projectTopics)) {
 			const t = str(v)?.toLowerCase();
-			if (t && SEGMENT_RE.test(t)) projectTopics[k] = t;
+			if (t && SEGMENT_RE.test(t) && !NO_TOPIC_NAMES.has(t)) projectTopics[k] = t;
 		}
 	const rules: Rule[] = Array.isArray(r.rules)
 		? r.rules.filter(isObj).flatMap((x) =>
@@ -825,10 +825,18 @@ async function pruneGroup(base: string, topic: string): Promise<void> {
 	if (slash >= 0) await fsp.rmdir(path.join(base, topic.slice(0, slash))).catch(() => {});
 }
 
-function checkTopic(name: string): string {
+/**
+ * Validate a topic name. A name that is `NO_TOPIC_NAMES` (null, none, undefined), or a group of that name, is refused when
+ * `reserved` is true (every name a note is created under), because lesson_search reads such a topic argument as "no topic" and
+ * could never find it. Pass `reserved: false` for a name that must already exist (the source of a rename or move, a
+ * replace or delete), so a note an older version created under such a name can still be moved away or removed.
+ */
+function checkTopic(name: string, reserved = true): string {
 	const topic = name.trim().toLowerCase();
 	if (!TOPIC_RE.test(topic))
 		throw new Error(`Invalid topic "${name}". Use [a-z0-9][a-z0-9-]{0,47}, optionally <group>/<name> (e.g. git-worktree, project-<slug>, project-<slug>/<area>).`);
+	if (reserved && (NO_TOPIC_NAMES.has(topic) || NO_TOPIC_NAMES.has(topic.split("/")[0])))
+		throw new Error(`Invalid topic "${name}": null, none and undefined are reserved (lesson_search reads them as "no topic"); choose another name.`);
 	return topic;
 }
 
@@ -887,7 +895,8 @@ function similarError(similar: SimilarLesson[]): string {
 }
 
 export async function recordLesson(env: RecordEnv, input: RecordInput): Promise<RecordResult> {
-	const topic = checkTopic(input.topic);
+	// Only an add creates a note; replace, delete and move name a topic that already exists.
+	const topic = checkTopic(input.topic, input.action === "add");
 	const title = checkTitle(input.title);
 	const rawNewTitle = given(input.newTitle);
 	if (rawNewTitle !== undefined && input.action !== "replace") throw new Error('"newTitle" is only for replace.');
@@ -1026,7 +1035,7 @@ export interface Rename {
 
 /** `from` → `to` for every topic in the folder (`from` may also be a group name, renaming its subtopics). */
 export function planRename(topics: string[], from: string, to: string): Rename[] {
-	const f = checkTopic(from);
+	const f = checkTopic(from, false);
 	const t = checkTopic(to);
 	if (topics.includes(f)) return [{ from: f, to: t }];
 	const members = topics.filter((x) => x.startsWith(`${f}/`));
@@ -1040,7 +1049,7 @@ export function planRename(topics: string[], from: string, to: string): Rename[]
  * `<prefix>-<area>` → `<group>/<area>`. Topics already in a group are left alone.
  */
 export function planGroup(topics: string[], prefix: string, group: string, main = "general"): Rename[] {
-	const p = checkTopic(prefix);
+	const p = checkTopic(prefix, false);
 	const g = checkTopic(group);
 	if (p.includes("/") || g.includes("/")) throw new Error("prefix and group must be single names.");
 	const out: Rename[] = [];
@@ -1664,6 +1673,9 @@ export function topicLine(t: TopicInfo, cap = MAX_DESCRIPTION): string {
 	return `- ${t.topic} (${t.count})${shown ? ` — ${shown}` : ""}`;
 }
 
+/** Topic names `lesson_search` reads as "no topic", so no note may be created under them (see `checkTopic`). */
+export const NO_TOPIC_NAMES: ReadonlySet<string> = new Set(["null", "undefined", "none"]);
+
 /**
  * The topic a search is limited to, lowercased, or undefined for "no topic". Models often fill an omitted optional
  * argument with the text "null", so a missing value, a blank string and the texts null, undefined and none
@@ -1672,7 +1684,7 @@ export function topicLine(t: TopicInfo, cap = MAX_DESCRIPTION): string {
 export function searchTopic(topic: unknown): string | undefined {
 	if (typeof topic !== "string") return undefined;
 	const t = topic.trim().toLowerCase();
-	return t && !["null", "undefined", "none"].includes(t) ? t : undefined;
+	return t && !NO_TOPIC_NAMES.has(t) ? t : undefined;
 }
 
 /**

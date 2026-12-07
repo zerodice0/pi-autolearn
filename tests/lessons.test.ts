@@ -929,8 +929,38 @@ test("the text \"null\" for description or toTopic counts as absent, and a store
 	expect(parseNote("---\ndescription: null\n---\n# x\n", "x").description).toBe("");
 });
 
+test("reserved topic names: null, none and undefined (any case, also as a group) are refused when a note is created, but an existing note of that name can be moved away or removed", async () => {
+	const env = recordEnv("reserved");
+	await recordLesson(env, add);
+	for (const name of ["none", "NULL", " Undefined ", "none/general", "null/x"]) {
+		await expect(recordLesson(env, { ...add, topic: name, title: "New", description: "d" })).rejects.toThrow(/reserved/);
+		// A flat toTopic of that name already counts as absent ("toTopic is required"); a group of that name reaches the check.
+		await expect(recordLesson(env, { action: "move", topic: add.topic, title: add.title, toTopic: name, description: "d" })).rejects.toThrow(name.includes("/") ? /reserved/ : /toTopic.*required/);
+	}
+	const names = [add.topic, "proj-a", "proj-a-ios"];
+	expect(() => planRename(names, add.topic, "none")).toThrow(/reserved/);
+	expect(() => planRename(names, "proj-a", "Undefined")).toThrow(/reserved/);
+	expect(() => planGroup(names, "proj-a", "null")).toThrow(/reserved/);
+	// Only the whole name or the group is reserved: a member called "none" inside a group is searched as "project-a/none".
+	expect(planGroup(names, "proj-a", "project-a", "none")[0].to).toBe("project-a/none");
+	expect(fs.existsSync(path.join(env.dir, "topics", "none.md"))).toBe(false);
+	// Similar but different names stay valid.
+	expect(planRename(names, add.topic, "nonexistent")).toEqual([{ from: add.topic, to: "nonexistent" }]);
+	await recordLesson(env, { ...add, topic: "none-of-it", title: "Fine", description: "d" });
+	await recordLesson(env, { ...add, topic: "nil", title: "Nil is a topic", description: "d" });
+	// A note an older version created as topics/none.md is still reachable for clean-up.
+	const legacy = path.join(env.dir, "topics", "none.md");
+	fs.writeFileSync(legacy, fs.readFileSync(path.join(env.dir, "topics", "nil.md"), "utf8").replace("# nil", "# none"));
+	await recordLesson(env, { ...add, action: "replace", topic: "none", title: "Nil is a topic", body: "- rule: x\n- why: y\n- how to apply: z" });
+	expect(planRename(["none"], "none", "kept")).toEqual([{ from: "none", to: "kept" }]);
+	await recordLesson(env, { action: "move", topic: "none", title: "Nil is a topic", toTopic: "kept", description: "d" });
+	expect(fs.existsSync(legacy)).toBe(false);
+	await recordLesson(env, { action: "delete", topic: "kept", title: "Nil is a topic" });
+});
+
 test("project topic: projectTopics overrides project-<slug>; the prompt puts the project's subtopics first and points to them", () => {
-	const cfg = parseConfig({ projectTopics: { "/w/photo_app_v2": "Photo-App", "/w/bad": "a/b", "/w/empty": "" } });
+	const cfg = parseConfig({ projectTopics: { "/w/photo_app_v2": "Photo-App", "/w/bad": "a/b", "/w/empty": "", "/w/none": "None", "/w/null": "null" } });
+	// A reserved name would make every lesson recorded for the project fail, so the setting is ignored.
 	expect(cfg.projectTopics).toEqual({ "/w/photo_app_v2": "photo-app" });
 	expect(projectTopic("/w/photo_app_v2", cfg.projectTopics)).toBe("photo-app");
 	expect(projectTopic("/w/photo_app_v2")).toBe("project-photo-app-v2");

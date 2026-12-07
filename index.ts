@@ -35,6 +35,7 @@ import {
 	parseConfig,
 	listTopics,
 	pendingFindings,
+	NO_TOPIC_NAMES,
 	planGroup,
 	planPrefixMigration,
 	planRename,
@@ -1251,6 +1252,10 @@ export default function autolearn(pi: ExtensionAPI) {
 					const name = arg.toLowerCase();
 					if (name !== "default" && !/^[a-z0-9][a-z0-9-]{0,47}$/.test(name)) {
 						ctx.ui.notify(`주제 이름은 [a-z0-9][a-z0-9-]{0,47} 형식이어야 합니다: ${arg}`, "warning");
+						return;
+					}
+					if (NO_TOPIC_NAMES.has(name)) {
+						ctx.ui.notify(`null, none, undefined는 예약된 주제 이름입니다: ${arg}`, "warning");
 						return;
 					}
 					updateConfig(configPath(), (raw) => {

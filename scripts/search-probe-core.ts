@@ -3,6 +3,7 @@
  * metrics over them, sampling, and the blind judge prompt and verdict. No file, network or process
  * access happens here; `search-probe.ts` does the I/O.
  */
+import { searchTopic } from "../lessons.ts";
 
 // ---------------------------------------------------------------- types
 
@@ -39,8 +40,10 @@ export interface SearchEvent {
 	/** The call passed the text "null" (or similar) as the topic. Before the fix the tool took that as a topic of that name (no results); now it means no topic. */
 	nullTopic?: true;
 	limit?: number;
-	/** `unlabelled`: the answer has no `검색 방식:` first line (written before 0.14.0, or an empty query). */
+	/** `unlabelled`: the answer has no `검색 방식:` first line (written before 0.14.0, an empty query, a no-vault answer or an error). */
 	method: Method;
+	/** The answer is the text a session without a vault gets, `NO_VAULT_TEXT`. */
+	noVault?: true;
 	/** Embedding model of a semantic answer. */
 	model?: string;
 	/** Why the word search ran, as written in the first line. */
@@ -54,6 +57,8 @@ export interface SearchEvent {
 	next: NextItem[];
 }
 
+/** What lesson_search answers when the project has no vault (index.ts), from 0.14.0 on and without a method line. */
+export const NO_VAULT_TEXT = "아직 기록된 교훈이 없습니다.";
 export const MAX_BODY_KEPT = 1000;
 export const MAX_ITEM_CHARS = 4000;
 export const MAX_NEXT_ITEMS = 200;
@@ -61,13 +66,14 @@ export const MAX_NEXT_ITEMS = 200;
 // ---------------------------------------------------------------- reading answers
 
 const SEMANTIC_HEAD = /^검색 방식: 의미 검색 \((.*?)\)/;
-const LEXICAL_HEAD = /^검색 방식: 단어 검색 \(이유: ([\s\S]*)\)\s*$/;
+/** The reason may hold a newline (a server message), so it runs to the first ")" that ends the line before the blank line. */
+const LEXICAL_HEAD = /^검색 방식: 단어 검색 \(이유: ([\s\S]*?)\)(?:\n\n|\s*$)/;
 
 export function parseMethod(text: string): { method: Method; model?: string; reason?: string } {
 	const first = text.split("\n", 1)[0] ?? "";
 	const s = SEMANTIC_HEAD.exec(first);
 	if (s) return { method: "semantic", model: s[1] };
-	const l = LEXICAL_HEAD.exec(first);
+	const l = LEXICAL_HEAD.exec(text);
 	if (l) return { method: "lexical", reason: l[1] };
 	return { method: "unlabelled" };
 }
@@ -108,9 +114,6 @@ type Json = Record<string, any>;
 
 const isObj = (v: unknown): v is Json => !!v && typeof v === "object" && !Array.isArray(v);
 const asString = (v: unknown) => (typeof v === "string" ? v : undefined);
-const NULLISH = new Set(["", "null", "none", "undefined", "nil"]);
-/** Models sometimes fill an optional argument with the text "null"; that counts as absent. */
-export const given = (v: unknown): string | undefined => (typeof v === "string" && !NULLISH.has(v.trim().toLowerCase()) ? v : undefined);
 
 const resultText = (content: unknown): string => {
 	if (typeof content === "string") return content;
@@ -158,6 +161,40 @@ function toTurn(entry: Json): Turn | undefined {
 				items.push({ kind: "toolCall", id: asString(c.id), name: c.name, text: safeJson(c.arguments), args: isObj(c.arguments) ? c.arguments : {} });
 		}
 	return { role: "assistant", ts, items };
+}
+
+// ---------------------------------------------------------------- redaction
+
+export const REDACTED = "[REDACTED]";
+
+const KEY_NAMES = "(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|authorization|credential|private[_-]?key)";
+const SECRET_PATTERNS: [RegExp, string][] = [
+	[/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, REDACTED],
+	[/\bBearer\s+[A-Za-z0-9._~+\/=-]{8,}/gi, `Bearer ${REDACTED}`],
+	[/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}/g, REDACTED],
+	[/\bgh[pousr]_[A-Za-z0-9]{20,}/g, REDACTED],
+	[/\bgithub_pat_[A-Za-z0-9_]{20,}/g, REDACTED],
+	[/\bxox[abprs]-[A-Za-z0-9-]{10,}/g, REDACTED],
+	[/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, REDACTED],
+	[/\bAIza[0-9A-Za-z_-]{30,}/g, REDACTED],
+	[/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, REDACTED],
+	// user:password@ in a URL
+	[/(:\/\/[^\s\/:@"'\\]+:)[^\s\/@"'\\]+@/g, `$1${REDACTED}@`],
+	// name=value, name: value, "name":"value" (also with escaped quotes) for a name that says it is a secret
+	[new RegExp(`(${KEY_NAMES}[\\w-]*(?:\\\\*["'])?\\s*[:=]\\s*(?:\\\\*["'])?)[^\\s"'\\\\,;&]{6,}`, "gi"), `$1${REDACTED}`],
+	// a long unbroken run of letters and digits that mixes both is most likely a key or hash
+	[/\b(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{32,}\b/g, REDACTED],
+];
+
+/**
+ * A conservative mask for text that may carry a credential: well-known token shapes, private key blocks, Bearer
+ * tokens, URL passwords, values after secret-sounding names and long letter-and-digit runs. It is a best effort,
+ * not a guarantee: the collected files must still be treated as private.
+ */
+export function redact(text: string): string {
+	let out = text;
+	for (const [re, to] of SECRET_PATTERNS) out = out.replace(re, to);
+	return out;
 }
 
 function safeJson(v: unknown): string {
@@ -220,7 +257,7 @@ export function extractEvents(jsonl: string, meta: { host: string; session: stri
 				for (const it of turns[j].items) {
 					if (it.kind === "toolCall" && it.name === "lesson_search") laterSearches++;
 					if (next.length < MAX_NEXT_ITEMS)
-						next.push({ msg, kind: it.kind, ...(it.name ? { name: it.name } : {}), text: it.text.slice(0, MAX_ITEM_CHARS) });
+						next.push({ msg, kind: it.kind, ...(it.name ? { name: it.name } : {}), text: redact(it.text).slice(0, MAX_ITEM_CHARS) });
 				}
 			}
 			events.push({
@@ -230,13 +267,14 @@ export function extractEvents(jsonl: string, meta: { host: string; session: stri
 				ts: turn.ts,
 				callId: c.id,
 				query: typeof a.query === "string" ? a.query : "",
-				...(given(a.topic) !== undefined ? { topic: given(a.topic) } : {}),
-				...(typeof a.topic === "string" && a.topic.trim() !== "" && given(a.topic) === undefined ? { nullTopic: true as const } : {}),
+				...(searchTopic(a.topic) !== undefined ? { topic: searchTopic(a.topic) } : {}),
+				...(typeof a.topic === "string" && a.topic.trim() !== "" && searchTopic(a.topic) === undefined ? { nullTopic: true as const } : {}),
 				...(typeof a.limit === "number" && Number.isFinite(a.limit) ? { limit: a.limit } : {}),
 				method: m.method,
 				...(m.model !== undefined ? { model: m.model } : {}),
 				...(m.reason !== undefined ? { reason: m.reason } : {}),
 				...(latency !== undefined ? { latencyMs: latency } : {}),
+				...(text.trim() === NO_VAULT_TEXT ? { noVault: true as const } : {}),
 				isError: res.isError === true,
 				results: parseResults(text),
 				laterSearches,
@@ -247,12 +285,12 @@ export function extractEvents(jsonl: string, meta: { host: string; session: stri
 	return events;
 }
 
-/** Drop repeated calls (a forked session repeats the calls of the session it forked from). */
+/** Drop repeated calls (a forked session repeats the calls of the session it forked from): same host, call id, time and query. */
 export function dedupeEvents(events: SearchEvent[]): { kept: SearchEvent[]; dropped: number } {
 	const seen = new Set<string>();
 	const kept: SearchEvent[] = [];
 	for (const e of events) {
-		const k = `${e.host}\u0000${e.callId}`;
+		const k = JSON.stringify([e.host, e.callId, e.ts, e.query]);
 		if (seen.has(k)) continue;
 		seen.add(k);
 		kept.push(e);
@@ -314,8 +352,29 @@ export function shuffled<T>(xs: readonly T[], seed: number): T[] {
 /** An event with a query: the empty-query call only lists titles and is left out of the signals. */
 export const hasQuery = (e: SearchEvent) => e.query.trim() !== "";
 
-/** Before 0.14.0 answers carry no method line; every labelled answer is from 0.14.0 or later. */
-export const groupOf = (e: SearchEvent): "before" | "after" => (e.method === "unlabelled" ? "before" : "after");
+export type Group = "before" | "after" | "other";
+
+/**
+ * Which side of the 0.14.0 change each event is on. Answers before 0.14.0 carry no method line and every labelled
+ * answer is from 0.14.0 or later, but an unlabelled answer is not always old: a no-vault answer, a tool error and an
+ * empty-query title list are unlabelled after 0.14.0 too. So:
+ * - an error, a no-vault answer, or an event with no readable time is "other" and left out of both sides;
+ * - otherwise a host's events before its first labelled answer are "before" and the rest "after" (a host that
+ *   upgraded at some point splits there; a host with no labelled answer is all "before").
+ */
+export function groupsOf(events: SearchEvent[]): (e: SearchEvent) => Group {
+	const firstLabelled = new Map<string, number>();
+	for (const e of events) {
+		const t = ms(e.ts);
+		if (e.method === "unlabelled" || e.isError || t === undefined) continue;
+		firstLabelled.set(e.host, Math.min(firstLabelled.get(e.host) ?? Infinity, t));
+	}
+	return (e) => {
+		const t = ms(e.ts);
+		if (e.isError || e.noVault || t === undefined) return "other";
+		return t < (firstLabelled.get(e.host) ?? Infinity) ? "before" : "after";
+	};
+}
 
 /** Another lesson_search came from a later assistant message before the next user message. */
 export const requeried = (e: SearchEvent) => e.laterSearches > 0;
@@ -376,7 +435,7 @@ function methodSection(es: SearchEvent[]): string[] {
 	const count = (m: Method) => es.filter((e) => e.method === m).length;
 	const lines = [
 		`  calls ${n}; semantic ${share(count("semantic"), n)}, lexical (labelled) ${share(count("lexical"), n)}, unlabelled/pre-0.14 ${share(count("unlabelled"), n)}`,
-		`  empty answers (no lesson shown): ${share(es.filter((e) => !e.results.length).length, n)}; tool errors: ${es.filter((e) => e.isError).length}`,
+		`  empty answers (no lesson shown): ${share(es.filter((e) => !e.results.length).length, n)}; tool errors: ${es.filter((e) => e.isError).length}; no-vault answers: ${es.filter((e) => e.noVault).length}`,
 	];
 	const reasons = new Map<string, number>();
 	for (const e of es) if (e.method === "lexical") reasons.set(reasonKey(e.reason ?? ""), (reasons.get(reasonKey(e.reason ?? "")) ?? 0) + 1);
@@ -421,13 +480,17 @@ export function formatReport(events: SearchEvent[], opts: { skippedHosts?: strin
 	out.push(`[all hosts] ${events.length} calls`, ...methodSection(events), "");
 
 	const q = events.filter(hasQuery);
-	const before = q.filter((e) => groupOf(e) === "before");
-	const after = q.filter((e) => groupOf(e) === "after");
+	const group = groupsOf(events);
+	const before = q.filter((e) => group(e) === "before");
+	const after = q.filter((e) => group(e) === "after");
+	const other = q.filter((e) => group(e) === "other");
 	out.push("(b) re-query rate (WEAK signal)", "");
 	out.push(
 		"  A call counts as re-queried when another lesson_search follows from a later assistant message before the next user message.",
 		"  A re-query may mean the first answer missed, but also a second topic or a deliberate follow-up; a missing re-query does not mean the answer helped.",
-		`  events with a query: before 0.14.0 = ${before.length}, after = ${after.length} (empty-query title listings left out)`,
+		`  events with a query: before 0.14.0 = ${before.length}, after = ${after.length}; left out as "other" (tool errors, no-vault answers, no readable time): ${other.length}; empty-query title listings left out`,
+		"  Before and after are split per host at the time of that host's first labelled answer (a host with none counts as before).",
+		"  The 95% intervals (Wilson) assume independent calls, but calls cluster by session and project, so they are optimistic: treat them as a lower bound on the real uncertainty.",
 	);
 	const rq = (es: SearchEvent[]) => shareCi(es.filter(requeried).length, es.length);
 	out.push(`  before: ${rq(before)}`, `  after:  ${rq(after)}`);
@@ -571,6 +634,8 @@ export function parseJudge(text: string, aIs: "lexical" | "semantic"): Judged | 
 export interface Judgement {
 	verdict: Verdict | "identical";
 	reason: string;
+	/** Which method's list was shown as list A. */
+	aIs?: "lexical" | "semantic";
 }
 
 /** Counts, shares and 95% intervals of the judged verdicts (identical lists are counted apart). */
@@ -587,6 +652,10 @@ export function formatVerdicts(js: Judgement[]): string {
 	];
 	const decided = c("semantic") + c("lexical");
 	if (decided) lines.push(`  among decided (semantic vs lexical): semantic ${shareCi(c("semantic"), decided)}`);
+	// Position-bias check: with the order random, a judge with no position preference picks list A about half of the time.
+	const picked = judged.filter((j) => j.aIs && (j.verdict === "semantic" || j.verdict === "lexical"));
+	if (picked.length) lines.push(`  judge picked list A (position-bias check, about 50% expected): ${shareCi(picked.filter((j) => j.verdict === j.aIs).length, picked.length)}`);
+	lines.push("  The intervals assume independent queries; queries cluster by project and session, so they are optimistic.");
 	return lines.join("\n");
 }
 

@@ -16,6 +16,7 @@ import {
 	FOLDER_RE,
 	type Raw,
 	type Rule,
+	NO_TOPIC_NAMES,
 	SEGMENT_RE,
 	defaultVaultOf,
 	expandHome,
@@ -495,6 +496,7 @@ export async function autolearnSetup(ui: SetupUI, env: SetupEnv): Promise<void> 
 							const name = s.toLowerCase();
 							// "default" resets, as in `/autolearn topic default`.
 							if (name === "default") return { reset: true };
+							if (NO_TOPIC_NAMES.has(name)) return { error: `null, none, undefined는 예약된 주제 이름입니다: ${s}` };
 							return SEGMENT_RE.test(name) ? { value: name } : { error: `주제 이름은 [a-z0-9][a-z0-9-]{0,47} 형식이어야 합니다: ${s}` };
 						},
 						(raw, v) => {
