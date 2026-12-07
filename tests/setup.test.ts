@@ -390,6 +390,19 @@ test("config writes: take the lock, release it, take over a lock left by a dead 
 	expect(fs.existsSync(`${file}.lock`)).toBe(false);
 });
 
+test("config lock: a holder whose lock was taken over never removes the new holder's lock", () => {
+	write({});
+	const other = "424242\nanother-holders-token\n";
+	updateConfig(file, () => {
+		fs.rmSync(`${file}.lock`); // as if it had been judged stale and taken over by someone else
+		fs.writeFileSync(`${file}.lock`, other);
+	});
+	expect(fs.readFileSync(`${file}.lock`, "utf8")).toBe(other);
+	// A live holder's lock is not taken over before it is stale, and it stays when the wait ends.
+	expect(() => updateConfig(file, () => {})).toThrow("다른 프로세스");
+	expect(fs.readFileSync(`${file}.lock`, "utf8")).toBe(other);
+}, 15000);
+
 // ---------------------------------------------------------------- the command
 
 function fakePi(hasUI: boolean, ui: object) {

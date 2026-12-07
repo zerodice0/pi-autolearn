@@ -27,8 +27,10 @@ const BUILD_BATCH = 16;
 const BUILD_TIMEOUT_MS = 30_000;
 /** Less than this left of a search's time budget is not worth a document request. */
 const INLINE_MIN_LEFT_MS = 250;
-/** How long a search may wait for the cache file lock before it answers without saving vectors. */
+/** The most a search waits for the cache file lock, and only while its time budget lasts; then it answers without saving vectors. */
 const INLINE_LOCK_WAIT_MS = 1000;
+/** A build lock whose pid cannot be read is left alone this long: its creator may not have written the pid yet. */
+const BUILD_PID_GRACE_MS = 5000;
 /** A build lock whose holder has not touched it for this long is taken over. */
 const BUILD_STALE_MS = 2 * 60 * 1000;
 
@@ -124,7 +126,7 @@ export function readVectorCache(dir: string, info: EmbeddingInfo, readOnly = fal
  */
 export function writeVectors(dir: string, info: EmbeddingInfo, added: Map<string, Float32Array>, keep?: Set<string>, waitMs?: number): void {
 	const file = cacheFile(dir);
-	withFileLockSync(`${file}.lock`, () => {
+	const save = () => {
 		const old = readCacheFile(file);
 		const vectors: Record<string, string> = old && fits(old, info) ? { ...old.vectors } : {};
 		for (const [k, v] of added) vectors[k] = toB64(v);
@@ -138,7 +140,16 @@ export function writeVectors(dir: string, info: EmbeddingInfo, added: Map<string
 			fs.rmSync(tmp, { force: true });
 			throw e;
 		}
-	}, { waitMs });
+	};
+	if (waitMs === undefined || waitMs > 0) return withFileLockSync(`${file}.lock`, save, { waitMs });
+	// No time to wait: one try, and no sleeping when the lock is busy.
+	const lock = tryLockFile(`${file}.lock`, (i) => i.ageMs > 10_000);
+	if (!lock) throw new Error(`${file}.lock is busy`);
+	try {
+		save();
+	} finally {
+		lock.release();
+	}
 }
 
 // ---------------------------------------------------------------- one builder per host and vault
@@ -156,7 +167,7 @@ const alive = (pid: number) => {
 function tryBuildLock(dir: string): LockFile | undefined {
 	// The holder is gone, or has made no progress for a long time: the lock is taken over.
 	try {
-		return tryLockFile(`${cacheBase(dir)}.build.lock`, ({ pid, ageMs }) => !(pid !== undefined && alive(pid) && ageMs < BUILD_STALE_MS));
+		return tryLockFile(`${cacheBase(dir)}.build.lock`, ({ pid, ageMs }) => (pid === undefined ? ageMs > BUILD_PID_GRACE_MS : !(alive(pid) && ageMs < BUILD_STALE_MS)));
 	} catch {
 		return undefined;
 	}
@@ -264,6 +275,8 @@ async function semanticAnswer(
 			return lexical(`교훈 ${missing.length}개의 벡터가 아직 없음 (${why ? `${why}, ` : ""}${progress})`);
 		};
 		if (missing.length > INLINE_MAX) return background("");
+		// This process already builds the vault: the build embeds the lessons, not this search.
+		if (pendingBuild(dir)) return background("");
 		const left = config.timeoutMs - (Date.now() - t0);
 		if (left < INLINE_MIN_LEFT_MS) return background("이 검색의 시간 예산을 다 씀");
 		const r = await embedDocuments(missing.map((d) => ({ title: d.title, text: d.text })), { deadlineMs: left });
@@ -277,9 +290,11 @@ async function semanticAnswer(
 		const added = new Map(missing.map((d, i) => [d.key, r.vectors[i]] as const));
 		for (const [k, v] of added) vectors.set(k, v);
 		try {
-			writeVectors(dir, query.info, added, undefined, INLINE_LOCK_WAIT_MS);
+			// Wait for the cache lock only as long as this search's budget lasts, never past it.
+			const budgetLeft = config.timeoutMs - (Date.now() - t0);
+			writeVectors(dir, query.info, added, undefined, Math.min(INLINE_LOCK_WAIT_MS, budgetLeft));
 		} catch {
-			// The answer does not depend on the cache file; the next search tries again.
+			// The answer does not depend on the cache file; the next search or the background build writes the vectors.
 		}
 	}
 	const limit = searchLimit(q.limit);

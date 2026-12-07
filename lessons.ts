@@ -8,6 +8,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { type LockFile, tryLockFile } from "./embedding.ts";
 
 // ---------------------------------------------------------------- limits
 
@@ -123,38 +124,24 @@ export function loadConfig(file: string): Config {
 }
 
 /**
- * Run `fn` holding an exclusive lock file that every process using the same config takes. A lock
- * older than `staleMs` (its holder died) is taken over; a lock that stays busy for `waitMs` throws.
+ * Run `fn` holding an exclusive lock file that every process using the same config takes. The lock
+ * carries its holder's token, so a process only ever removes its own lock. A lock older than `staleMs`
+ * (its holder died) is taken over; a lock that stays busy for `waitMs` throws.
  */
 function withConfigLock<T>(file: string, fn: () => T, waitMs = 5000, staleMs = 10_000): T {
-	const lock = `${file}.lock`;
 	fs.mkdirSync(path.dirname(file), { recursive: true });
 	const deadline = Date.now() + waitMs;
+	let lock: LockFile | undefined;
 	for (;;) {
-		try {
-			const fd = fs.openSync(lock, "wx", 0o600);
-			try {
-				fs.writeSync(fd, `${process.pid}\n`);
-			} finally {
-				fs.closeSync(fd);
-			}
-			break;
-		} catch (e: any) {
-			if (e?.code !== "EEXIST") throw e;
-			try {
-				if (Date.now() - fs.statSync(lock).mtimeMs > staleMs) {
-					fs.rmSync(lock, { force: true });
-					continue;
-				}
-			} catch {}
-			if (Date.now() > deadline) throw new Error(`${file}을(를) 다른 프로세스가 고치고 있습니다. 잠시 뒤 다시 시도하세요.`);
-			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
-		}
+		lock = tryLockFile(`${file}.lock`, (i) => i.ageMs > staleMs);
+		if (lock) break;
+		if (Date.now() > deadline) throw new Error(`${file}을(를) 다른 프로세스가 고치고 있습니다. 잠시 뒤 다시 시도하세요.`);
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
 	}
 	try {
 		return fn();
 	} finally {
-		fs.rmSync(lock, { force: true });
+		lock.release();
 	}
 }
 

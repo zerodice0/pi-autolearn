@@ -6,7 +6,7 @@ import * as path from "node:path";
 import autolearn from "../index.ts";
 import { embeddingStatus, resetEmbeddingState } from "../embedding.ts";
 import { serializeNote, searchLessons, type Note } from "../lessons.ts";
-import { cacheBase, INLINE_MAX, pendingBuild, searchLessonsSemantic } from "../semantic.ts";
+import { cacheBase, INLINE_MAX, pendingBuild, searchLessonsSemantic, writeVectors } from "../semantic.ts";
 import { fakeServer } from "./fake-embed-server.ts";
 
 const repo = path.resolve(import.meta.dir, "..");
@@ -253,6 +253,77 @@ test("cache: one session per host builds; a live lock keeps others out and a dea
 		await searchLessonsSemantic(dir, { query: "car" });
 		await pendingBuild(dir);
 		expect(s.docTitles).toHaveLength(2 * (INLINE_MAX + 3));
+	} finally {
+		s.stop();
+	}
+});
+
+test("cache: a build lock whose pid cannot be read yet is left alone for a short while, then taken over", async () => {
+	writeNote("many", Array.from({ length: INLINE_MAX + 3 }, (_, i) => lesson(`item ${i}`, `car number ${i}`)));
+	const s = fakeServer();
+	try {
+		useServer(s.url);
+		const lock = `${cacheBase(dir)}.build.lock`;
+		fs.mkdirSync(path.dirname(lock), { recursive: true });
+		fs.writeFileSync(lock, ""); // just created by another session, pid not written yet
+		const fresh = await searchLessonsSemantic(dir, { query: "car" });
+		expect(firstLine(fresh)).toContain("다른 세션이 만드는 중");
+		expect(pendingBuild(dir)).toBeUndefined();
+		expect(fs.readFileSync(lock, "utf8")).toBe("");
+		const old = new Date(Date.now() - 30_000);
+		fs.utimesSync(lock, old, old); // nobody filled it in for a long time
+		expect(firstLine(await searchLessonsSemantic(dir, { query: "car" }))).toContain("백그라운드에서 만드는 중");
+		await pendingBuild(dir);
+		expect(s.docTitles).toHaveLength(INLINE_MAX + 3);
+	} finally {
+		s.stop();
+	}
+});
+
+test("budget: a busy cache lock is not waited for once the budget is spent, and never past it; the vectors are saved later", async () => {
+	seed();
+	const s = fakeServer();
+	try {
+		useServer(s.url);
+		const first = await searchLessonsSemantic(dir, { query: "car" }); // warms the server info; vectors are saved
+		expect(firstLine(first)).toContain("의미 검색");
+		const lock = `${cacheBase(dir)}.json.lock`;
+		fs.writeFileSync(lock, `${process.pid}\n`); // a fresh lock held by another session
+		const info = { model: "test/embed-1", dim: 768, docFormat: "title: {title} | text: {text}" };
+		const t0 = Date.now();
+		expect(() => writeVectors(dir, info, new Map([["k", new Float32Array(768)]]), undefined, 0)).toThrow();
+		expect(Date.now() - t0).toBeLessThan(100);
+		expect(fs.readFileSync(lock, "utf8")).toBe(`${process.pid}\n`);
+		// A search with an uncached lesson waits for that lock at most for what is left of its budget, then answers.
+		writeNote("extra", [lesson("fresh", "a new automobile lesson")]);
+		const t1 = Date.now();
+		const second = await searchLessonsSemantic(dir, { query: "car" });
+		expect(firstLine(second)).toContain("의미 검색");
+		expect(Date.now() - t1).toBeLessThan(1000 + MARGIN_MS);
+		fs.rmSync(lock);
+		const vectors = JSON.parse(fs.readFileSync(`${cacheBase(dir)}.json`, "utf8")).vectors;
+		expect(Object.keys(vectors)).toHaveLength(4); // the new lesson was not saved; the next search does
+	} finally {
+		s.stop();
+	}
+});
+
+test("budget: while this process builds the vault, a search does not embed documents inline", async () => {
+	writeNote("many", Array.from({ length: INLINE_MAX + 4 }, (_, i) => lesson(`item ${i}`, `car number ${i}`)));
+	writeNote("few", [lesson("one", "automobile alone"), lesson("two", "vehicle alone")]);
+	const s = fakeServer({ docDelayMs: 700 });
+	try {
+		useServer(s.url, { timeoutMs: 5000 });
+		const first = await searchLessonsSemantic(dir, { query: "car", topic: "many" });
+		expect(firstLine(first)).toContain("백그라운드에서 만드는 중");
+		expect(pendingBuild(dir)).toBeDefined();
+		const before = s.docTitles.length;
+		const t0 = Date.now();
+		const second = await searchLessonsSemantic(dir, { query: "car", topic: "few" }); // 2 missing: small enough for inline
+		expect(firstLine(second)).toContain("교훈 2개의 벡터가 아직 없음 (백그라운드에서 만드는 중)");
+		expect(Date.now() - t0).toBeLessThan(500);
+		expect(s.docTitles.slice(before)).not.toContain("one");
+		await pendingBuild(dir);
 	} finally {
 		s.stop();
 	}

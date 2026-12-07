@@ -269,7 +269,8 @@ def listening_sockets():
         n = int(os.environ.get("LISTEN_FDS", "0"))
         return [socket.socket(fileno=3 + i) for i in range(n)]
     host, port = os.environ.get("EG_HOST", "127.0.0.1"), int(os.environ.get("EG_PORT", "18765"))
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    s = socket.socket(family, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind((host, port))  # fails at once if another server already holds the port
     s.listen(64)

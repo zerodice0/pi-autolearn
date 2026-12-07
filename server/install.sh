@@ -40,7 +40,9 @@ while [ $# -gt 0 ]; do
 	esac
 done
 
+case "$DIR" in /*) ;; *) die "--dir must be an absolute path: $DIR" ;; esac
 case "$DIR" in ''|*[!A-Za-z0-9._/-]*) die "--dir may only contain letters, digits and . _ / - (it is written into the service files): $DIR" ;; esac
+case "$MODEL" in ''|-*|*[!A-Za-z0-9._/-]*) die "--model may only contain letters, digits and . _ / - and must not start with - (it is written into the service files): $MODEL" ;; esac
 case "$PORT" in ''|*[!0-9]*) die "--port must be a number" ;; esac
 [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || die "--port must be 1-65535"
 for addr in ${LISTEN//,/ }; do
@@ -84,6 +86,7 @@ render() { # render TEMPLATE OUTPUT: replace the @NAME@ placeholders
 	local text
 	text="$(<"$1")"
 	text="${text//@INSTALL_DIR@/$DIR}"
+	text="${text//@MODEL@/$MODEL}"
 	text="${text//@PORT@/$PORT}"
 	text="${text//@LOG_FILE@/${LOG_FILE:-}}"
 	text="${text//@LISTEN_LINES@/${LISTEN_LINES:-}}"

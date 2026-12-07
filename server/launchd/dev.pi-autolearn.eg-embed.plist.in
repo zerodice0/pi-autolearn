@@ -8,6 +8,8 @@
 		<string>bfloat16</string>
 		<key>EG_IDLE_MIN</key>
 		<string>15</string>
+		<key>EG_MODEL</key>
+		<string>@MODEL@</string>
 		<key>EG_LAUNCHD_SOCKET</key>
 		<string>Listeners</string>
 		<key>EG_THREADS</key>
