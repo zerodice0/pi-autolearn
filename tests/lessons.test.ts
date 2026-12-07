@@ -348,11 +348,30 @@ test("search: PI_CTX_LESSON_LIMIT=0 restores the old default 8; other values are
 	expect(count("0", 2)).toBe(2);
 	expect(count("0", "null")).toBe(8);
 	expect(count("3")).toBe(3);
-	expect(count("99")).toBe(20);
+	expect(count("20")).toBe(20);
+	// out of range or not a whole number: a typo, so the default 5
+	expect(count("99")).toBe(5);
+	expect(count("-3")).toBe(5);
+	expect(count("2.5")).toBe(5);
+	expect(count("0.5")).toBe(5);
 	expect(count("abc")).toBe(5);
 	expect(count("")).toBe(5);
 	expect(withLessonLimit("0", defaultSearchLimit)).toBe(8);
 	expect(withLessonLimit(undefined, defaultSearchLimit)).toBe(5);
+});
+
+test("search: the probe detail counts only results that survive the 8KB cap, and zero matches need no old-default render", () => {
+	const dir = fixture("search-limit-cap");
+	writeTopic(dir, "git", "Git", Array.from({ length: 10 }, (_, i) => lesson(`Match ${i}`, "가".repeat(1500))));
+	withLessonLimit(undefined, () => {
+		const d = searchLessonsDetail(dir, { query: "match" });
+		expect(d.text).toContain("8KB에서 잘림");
+		expect(d.returned).toBeLessThan(5);
+		expect(d.returned).toBeGreaterThan(0);
+		const none = searchLessonsDetail(dir, { query: "zzzz-nothing" });
+		expect(none.returned).toBe(0);
+		expect(none.legacyText).toBe(none.text);
+	});
 });
 
 test("search: the probe detail reports the returned count and the size the old default 8 would have returned", () => {

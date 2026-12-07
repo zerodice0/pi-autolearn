@@ -20,7 +20,7 @@ import {
 	withFileLockSync,
 } from "./embedding.ts";
 import {
-	type Lesson, type Note, type SearchAnswer, SEARCH_LEGACY_LIMIT, SEARCH_MAX_BYTES, readNotes, requestedSearchLimit, searchLessonsDetail, searchLimit, searchTopic, show, truncateBytes,
+	type Lesson, type Note, type SearchAnswer, SEARCH_LEGACY_LIMIT, SEARCH_MAX_BYTES, readNotes, requestedSearchLimit, searchLessonsDetail, searchLimit, searchTopic, show, truncateBytes, wholeBlocks,
 } from "./lessons.ts";
 
 /** Lessons that are embedded inside a search; more than this are filled in the background. */
@@ -313,18 +313,18 @@ async function semanticAnswer(
 		}
 	}
 	const limit = searchLimit(q.limit);
-	// One ranking serves both the answer and the old-default size: the best k are a prefix of the best 20.
+	// One ranking serves both the answer and the old-default size: the best k are a prefix of the best max(k, SEARCH_LEGACY_LIMIT).
 	const noLimit = requestedSearchLimit(q.limit) === null;
 	const ranked = topK(query.vectors[0], scoped.map((d) => vectors.get(d.key)!), noLimit ? Math.max(limit, SEARCH_LEGACY_LIMIT) : limit);
-	const render = (n: number) => {
+	const render = (n: number): { text: string; returned: number } => {
 		const top = ranked.slice(0, n);
 		const head = `검색 방식: 의미 검색 (${query.info.model}) · 교훈 ${scoped.length}개 중 ${top.length}개 표시`;
-		return truncateBytes(`${head}\n\n${top.map((t) => show(scoped[t.index].topic, scoped[t.index].lesson)).join("\n\n")}`, SEARCH_MAX_BYTES);
+		const blocks = top.map((t) => show(scoped[t.index].topic, scoped[t.index].lesson));
+		const text = truncateBytes(`${head}\n\n${blocks.join("\n\n")}`, SEARCH_MAX_BYTES);
+		return { text, returned: wholeBlocks(blocks, text) };
 	};
-	const text = render(limit);
-	return {
-		text,
-		returned: Math.min(limit, ranked.length),
-		legacyText: noLimit ? (limit === SEARCH_LEGACY_LIMIT ? text : render(SEARCH_LEGACY_LIMIT)) : null,
-	};
+	const { text, returned } = render(limit);
+	// With no more results than `limit`, the old default shows the same results: no second render.
+	const sameAsOld = limit === SEARCH_LEGACY_LIMIT || ranked.length <= limit;
+	return { text, returned, legacyText: noLimit ? (sameAsOld ? text : render(SEARCH_LEGACY_LIMIT).text) : null };
 }

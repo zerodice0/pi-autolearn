@@ -1665,6 +1665,19 @@ export function truncateBytes(s: string, max: number, marker = "\n… (8KB에서
 	return buf.subarray(0, cut).toString("utf8") + marker;
 }
 
+/** How many of `blocks`, in order, appear whole in `text` (a result cut by the byte cap does not count). */
+export function wholeBlocks(blocks: string[], text: string): number {
+	let at = 0;
+	let n = 0;
+	for (const b of blocks) {
+		const i = text.indexOf(b, at);
+		if (i < 0) break;
+		at = i + b.length;
+		n++;
+	}
+	return n;
+}
+
 /**
  * Descriptions come from hand-editable notes: keep them on one line and out of the prompt's XML tags.
  * A description longer than `cap` characters is shortened with `…`; `cap` 0 leaves it out.
@@ -1691,7 +1704,8 @@ export function searchTopic(topic: unknown): string | undefined {
 
 /**
  * The result count a search without `limit` returns. `PI_CTX_LESSON_LIMIT` unset or not a number: SEARCH_DEFAULT_LIMIT;
- * `0`: SEARCH_LEGACY_LIMIT (the switch off); a whole number from 1 to SEARCH_MAX_LIMIT: that number.
+ * `0`: SEARCH_LEGACY_LIMIT (the switch off); a whole number from 1 to SEARCH_MAX_LIMIT: that number. Anything else
+ * (negative, fractional or above SEARCH_MAX_LIMIT) is taken as a typo and is SEARCH_DEFAULT_LIMIT.
  */
 export function defaultSearchLimit(): number {
 	const raw = process.env.PI_CTX_LESSON_LIMIT?.trim();
@@ -1699,7 +1713,7 @@ export function defaultSearchLimit(): number {
 	const n = Number(raw);
 	if (!Number.isFinite(n)) return SEARCH_DEFAULT_LIMIT;
 	if (n === 0) return SEARCH_LEGACY_LIMIT;
-	return Math.min(SEARCH_MAX_LIMIT, Math.max(1, Math.floor(n)));
+	return Number.isInteger(n) && n >= 1 && n <= SEARCH_MAX_LIMIT ? n : SEARCH_DEFAULT_LIMIT;
 }
 
 /**
@@ -1721,7 +1735,8 @@ export const searchLimit = (limit?: unknown) => {
 };
 
 /**
- * A search answer with what the probe needs. `returned`: results shown. `legacyText`: the answer the old default
+ * A search answer with what the probe needs. `returned`: results shown in `text` whole, so a result the 8KB cap cut off
+ * is not counted. `legacyText`: the answer the old default
  * (SEARCH_LEGACY_LIMIT) would have produced from the same ranking, only when no `limit` was given; null otherwise.
  */
 export type SearchAnswer = { text: string; returned: number; legacyText: string | null };
@@ -1768,29 +1783,31 @@ export function searchLessonsDetail(dir: string, q: { query: string; topic?: unk
 	const ranked = found
 		.map((f, order) => ({ ...f, order, full: f.matched.length === terms.length, score: f.matched.reduce((s, t) => s + weight(t), 0) }))
 		.sort((x, y) => Number(y.full) - Number(x.full) || y.score - x.score || y.inTitle - x.inTitle || x.order - y.order);
-	const render = (n: number) => {
+	const render = (n: number): { text: string; returned: number } => {
 		const shown = ranked.slice(0, n);
 		const hits = shown.map((f, i) => `${!f.full && (i === 0 || shown[i - 1].full) ? "--- 일부 단어만 일치 ---\n\n" : ""}${show(f.topic, f.l)}`);
 		const full = ranked.filter((f) => f.full).length;
 		if (!hits.length) {
 			const list = readNotes(dir).map((n) => topicLine({ topic: n.topic, description: n.description, count: n.lessons.length, bytes: 0 }));
-			return truncateBytes(
-				`일치하는 교훈이 없습니다${topic ? ` (topic: ${topic})` : ""}. 주제 목록:\n${list.join("\n") || "(주제 없음)"}`,
-				SEARCH_MAX_BYTES,
-			);
+			return {
+				text: truncateBytes(
+					`일치하는 교훈이 없습니다${topic ? ` (topic: ${topic})` : ""}. 주제 목록:\n${list.join("\n") || "(주제 없음)"}`,
+					SEARCH_MAX_BYTES,
+				),
+				returned: 0,
+			};
 		}
 		const header =
 			full === ranked.length
 				? `${full}개 중 ${hits.length}개 표시`
 				: `모든 단어 일치 ${full}개, 일부 일치 ${ranked.length - full}개 중 ${hits.length}개 표시`;
-		return truncateBytes(`${header}\n\n${hits.join("\n\n")}`, SEARCH_MAX_BYTES);
+		const text = truncateBytes(`${header}\n\n${hits.join("\n\n")}`, SEARCH_MAX_BYTES);
+		return { text, returned: wholeBlocks(hits, text) };
 	};
-	const text = render(limit);
-	return {
-		text,
-		returned: Math.min(limit, ranked.length),
-		legacyText: noLimit ? (limit === SEARCH_LEGACY_LIMIT ? text : render(SEARCH_LEGACY_LIMIT)) : null,
-	};
+	const { text, returned } = render(limit);
+	// With no more results than `limit`, the old default shows the same results: no second render (and no second vault read).
+	const sameAsOld = limit === SEARCH_LEGACY_LIMIT || ranked.length <= limit;
+	return { text, returned, legacyText: noLimit ? (sameAsOld ? text : render(SEARCH_LEGACY_LIMIT).text) : null };
 }
 
 // ---------------------------------------------------------------- prompt block

@@ -166,7 +166,7 @@ bun scripts/search-probe.ts replay --sample 100 --judge-model <provider/model>  
 
 ## 미배포: `lesson_search` 기본 결과 수 5개
 
-- `limit`을 주지 않았을 때의 결과 수를 8개에서 5개로 줄였습니다(단어 검색과 의미 검색 모두). `limit`을 주면 전과 같이 그 수를 따르며 최대 20개입니다. 환경 변수 `PI_CTX_LESSON_LIMIT=0`이면 전의 기본값 8개로 돌아갑니다(1~20의 정수를 주면 그 수가 기본값이 됩니다).
+- `limit`을 주지 않았을 때의 결과 수를 8개에서 5개로 줄였습니다(단어 검색과 의미 검색 모두). `limit`을 주면 전과 같이 그 수를 따르며 최대 20개입니다. 환경 변수 `PI_CTX_LESSON_LIMIT=0`이면 전의 기본값 8개로 돌아갑니다(1~20의 정수를 주면 그 수가 기본값이 되고, 음수·소수·20 초과처럼 그 밖의 값은 오타로 보고 5개를 씁니다).
 - 호출마다 `pi.appendEntry("ctx-probe", ...)`로 `lesson-search` 기록을 세션에 남깁니다(모델 컨텍스트에는 들어가지 않습니다). 필드는 `v`, `item`, `toolCallId`, `requestedLimit`(주지 않았으면 null), `returned`, `returnedChars`, `oldDefaultChars`(`limit`을 주지 않았을 때만, 전의 기본값 8개였다면 돌려줬을 출력의 글자 수)입니다.
 
 ## 0.14.1에서 바뀐 점
