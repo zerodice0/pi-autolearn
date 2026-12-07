@@ -49,7 +49,6 @@ import {
 	recordLesson,
 	type Resolution,
 	resolveProject,
-	searchLessons,
 	setProjectChoice,
 	tidyDue,
 	TopicCache,
@@ -96,10 +95,13 @@ import {
 	withRun,
 } from "./schedule.ts";
 import { scheduleWizard } from "./wizard.ts";
+import { ensureEmbeddingChoice, embeddingStatus, embeddingStatusLine, probeEmbedding } from "./embedding.ts";
+import { searchLessonsSemantic } from "./semantic.ts";
+import { autolearnSetup } from "./setup.ts";
 
 const TOOLS = ["lesson_search", "lesson_record"];
 const NONE = "이 프로젝트에서는 기록하지 않음";
-const USAGE = "Usage: /autolearn [status|on|off|auto on|auto off|min <n>|compact [on|off|min <n>]|capture|vault [<name>|none|ask]|default [<name>|none]|reindex|tidy [on|off]|schedule [status|set <key>=<value>…|owner <host>|run|log|install|off]|topic [<name>|default]|rename <from> <to>|group <prefix> <group> [<main>]|migrate-prefix]";
+const USAGE = "Usage: /autolearn [status|setup|on|off|auto on|auto off|min <n>|compact [on|off|min <n>]|capture|vault [<name>|none|ask]|default [<name>|none]|reindex|tidy [on|off]|schedule [status|set <key>=<value>…|owner <host>|run|log|install|off]|topic [<name>|default]|rename <from> <to>|group <prefix> <group> [<main>]|migrate-prefix]";
 const SCHEDULE_USAGE =
 	"Usage: /autolearn schedule [status|set owner=<host> time=HH:MM days=매일|평일|주말|월,수,금 model=<provider/id[:level]> thinking=<level> fallback=<provider/id[:level]>|none depth=light|normal|deep defer=on|off max=<minutes>|owner <host>|run|log|install|off]";
 const FALLBACK_RESUME = `The previous model stopped with an error. You are another model continuing the same automated lesson tidy turn. Look at the tool results above to see what was already done, then finish the remaining findings with the same rules. Do not redo changes that already succeeded. Finish with one short Korean sentence that says what changed.`;
@@ -155,6 +157,7 @@ const REFUSED =
 const SEARCH_DESC = `Search the lesson notes (topics/*.md in the lessons folder of this project's vault).
 The whitespace-separated words of \`query\` are matched case-insensitively against one lesson section and its topic's name/description. Lessons containing every word come first; lessons containing only some follow, ranked by how many and how rare the matched words are.
 Returns \`topic › title\`, the meta line and the body (default 8 results, max 20, output capped at 8KB). With no match, returns the topic list.
+When an embedding server is configured and answers, lessons are instead ranked by meaning (similarity to the whole query), and the first line of the result says which method ran; otherwise the word match above is used.
 An empty \`query\` with \`topic\` lists every title in that topic with its date.`;
 
 const RECORD_DESC = `Record a reusable lesson in this project's vault (no user approval needed).
@@ -669,15 +672,21 @@ export default function autolearn(pi: ExtensionAPI) {
 		indexedSignature = undefined;
 		// Do not block startup on the prompt; tools stay inactive until a vault is chosen.
 		const needVault = refresh() && ctx.hasUI;
-		if (needVault) void ask(ctx);
+		const gen = generation;
 		void syncFolder(true);
 		if (ctx.hasUI && !child) {
 			try {
 				scheduleNotices();
 			} catch {}
-			// Not while the vault question is open: two dialogs at once. The next session catches up.
-			if (!needVault) void reconcileTimers(ctx).catch(() => {});
 		}
+		// One dialog at a time: the vault question, then the timer question, then the embedding server question.
+		void (async () => {
+			if (needVault) await ask(ctx);
+			else if (ctx.hasUI && !child) await reconcileTimers(ctx).catch(() => {});
+			// `ask` returns at once when another vault dialog is open; wait for it before the next dialog.
+			while (asking && gen === generation) await new Promise((r) => setTimeout(r, 200));
+			if (gen === generation && ctx.hasUI && !child) await ensureEmbeddingChoice(ctx);
+		})().catch(() => {});
 	});
 
 	/**
@@ -725,7 +734,7 @@ export default function autolearn(pi: ExtensionAPI) {
 		}),
 		async execute(_id, p) {
 			const t = target();
-			const result = t.read ? searchLessons(t.read, p) : "아직 기록된 교훈이 없습니다.";
+			const result = t.read ? await searchLessonsSemantic(t.read, p, { child }) : "아직 기록된 교훈이 없습니다.";
 			return { content: text(result), details: { vault: t.vault } };
 		},
 	});
@@ -931,6 +940,7 @@ export default function autolearn(pi: ExtensionAPI) {
 		lines.push(
 			`compactCapture: ${cfg.compactCapture} · compactMinToolCalls: ${cfg.compactMinToolCalls} · tool calls since last capture: ${sinceCapture}`,
 		);
+		lines.push(`embedding: ${embeddingStatusLine(embeddingStatus())}`);
 		const read = s && checkDirs(s.vaultPath, s.dir)?.dir;
 		const tidy = read ? readTidyState(read) : undefined;
 		if (read) lines.push(`last tidy: ${tidy ? `${tidy.last} (${tidy.host})` : "never"}`);
@@ -1156,6 +1166,24 @@ export default function autolearn(pi: ExtensionAPI) {
 				refresh();
 				if (verb === "status" && !arg) {
 					// just report
+				} else if (verb === "setup" && !arg) {
+					if (!ctx.hasUI) {
+						ctx.ui.notify("설정 화면은 UI가 있는 세션에서만 열 수 있습니다. 개별 명령은 /autolearn 사용법을 보세요.", "warning");
+						return;
+					}
+					await autolearnSetup(ctx.ui, {
+						file: configPath(),
+						root,
+						vaults: (c) => discoverVaults(c),
+						projectTopic: currentTopic,
+						changed: () => void refresh(),
+						schedule: async () => {
+							refresh();
+							await scheduleCommand("", ctx);
+						},
+					});
+					refresh();
+					return;
 				} else if ((verb === "on" || verb === "off") && !arg) {
 					set("enabled", verb === "on");
 					refresh();
@@ -1296,6 +1324,7 @@ export default function autolearn(pi: ExtensionAPI) {
 					ctx.ui.notify(USAGE, "warning");
 					return;
 				}
+				await probeEmbedding();
 				ctx.ui.notify(status(), "info");
 			} catch (e) {
 				ctx.ui.notify(`autolearn: ${e instanceof Error ? e.message : String(e)}`, "error");

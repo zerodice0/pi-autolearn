@@ -94,6 +94,8 @@ description: Herdr workspace·pane·worktree 운영과 CLI 사용에서 얻은 �
 - `defaultVault`: 규칙도 `projects` 값도 없는 프로젝트가 쓰는 vault다. 처음 vault를 물을 때 고른 값이 여기에 저장되므로, 한 호스트에서는 한 번만 묻는다. `false`면 기본값 없이 새 프로젝트마다 묻는다. 이 키가 없으면 `projects`에 저장된 vault가 한 가지뿐일 때 그 vault를 기본값으로 본다(이전 설정과의 호환).
 - `projectTopics`: 프로젝트 루트마다 프로젝트 주제(또는 그룹 디렉터리) 이름을 정한다. 값은 이름 하나(`[a-z0-9][a-z0-9-]{0,47}`)여야 하고, 맞지 않는 값은 무시한다. 값이 없으면 `project-<프로젝트 슬러그>`를 쓴다(이행 기간의 예외는 2절). 저장소 이름이 바뀌거나 여러 저장소가 한 주제를 같이 쓸 때 정한다. `/autolearn topic <name>`으로 바꿀 수 있다.
 - 확장은 이 파일을 다시 쓸 때 모르는 키를 지우지 않는다.
+- 쓰기는 `<파일>.lock` 잠금 파일(프로세스 번호를 적고, 10초 넘게 그대로면 주인이 죽은 낡은 잠금으로 보고 넘겨받으며, 5초 안에 잡지 못하면 쓰기를 포기하고 오류를 알린다)을 잡고 임시 파일에 쓴 뒤 rename한다. 파일이 올바른 JSON이 아니면 덮어쓰지 않는다. `/autolearn setup`(8절)이 쓰는 모든 쓰기가 이 경로를 지난다.
+- 임베딩 서버 설정은 이 파일이 아니라 `~/.pi/agent/embedding.json`에 있다(14절).
 
 ## 5. 프로젝트와 vault 결정
 
@@ -129,6 +131,7 @@ vault는 다음 위치에서 찾는다. vault 이름은 경로의 마지막 디�
   - 머리글은 모든 단어가 일치한 교훈만 있으면 `<N>개 중 <M>개 표시`, 일부 일치가 있으면 `모든 단어 일치 <N>개, 일부 일치 <K>개 중 <M>개 표시`다.
   - 결과는 `topic › 제목`, 메타 줄, 본문이다. 기본 8개, 최대 20개이며, 출력 전체를 8KB로 자른다.
   - 일치하는 교훈이 없으면 주제 목록을 돌려준다.
+  - 임베딩 서버(14절)가 켜져 있고 답하면 위의 단어 순서 대신 의미 순서로 찾고, 결과의 첫 줄에 어느 방식을 썼는지 적는다. 의미 검색이 불가능하면 단어 검색으로 답하고 그 이유를 첫 줄에 적는다.
   - query가 비어 있고 `topic`이 있으면 그 주제의 모든 제목과 날짜를 돌려준다(16KB까지). 큰 노트를 나눌 때 쓴다.
 - `lesson_record { action: "add" | "replace" | "delete" | "move", topic, title, body?, description?, toTopic?, newTitle?, force? }`
   - `add`: 새 교훈을 주제 노트 끝에 추가한다. 같은 제목이 있으면 실패하고 기존 교훈을 보여 준다. 주제가 새로 생길 때는 `description`이 있어야 한다.
@@ -164,8 +167,14 @@ vault는 다음 위치에서 찾는다. vault 이름은 경로의 마지막 디�
 ## 8. 자동 캡처 턴과 명령
 
 - `autoContinue`가 켜져 있으면, 도구 호출이 `minToolCalls` 이상인 실행이 끝날 때 캡처 턴을 한 번 실행한다. 캡처 턴에서는 `lesson_search`와 `lesson_record`만 허용한다. 기본값은 꺼짐이다.
-- `/autolearn [status|on|off|auto on|auto off|min <n>|compact [on|off|min <n>]|capture|vault [<name>|none|ask]|default [<name>|none]|reindex|tidy [on|off]|schedule [status|set <key>=<value>…|owner <host>|run|log|install|off]|topic [<name>|default]|rename <from> <to>|group <prefix> <group> [<main>]|migrate-prefix]`
+- `/autolearn [status|setup|on|off|auto on|auto off|min <n>|compact [on|off|min <n>]|capture|vault [<name>|none|ask]|default [<name>|none]|reindex|tidy [on|off]|schedule [status|set <key>=<value>…|owner <host>|run|log|install|off]|topic [<name>|default]|rename <from> <to>|group <prefix> <group> [<main>]|migrate-prefix]`
   - `status`: 프로젝트 루트, vault, 교훈 폴더, 주제 수, 교훈 수, 꺼진 이유, 마지막 자동 정리 시각, 직전 캡처 뒤의 도구 호출 수, 노트의 동기화 충돌 사본을 보여 준다.
+  - `setup`: 모든 영속 설정을 고치는 메뉴다. UI가 있는 세션에서만 쓴다.
+    - 첫 화면에 항목과 현재 값이 나오고, 항목을 고르면 그 항목을 고친 뒤 첫 화면으로 돌아온다. 마지막 항목 「닫기」나 Esc로 끝낸다. 항목 안에서 `← 뒤로`나 빈 입력은 바꾸지 않고 돌아오고, Esc는 화면 전체를 닫는다.
+    - 항목: `enabled`, `autoContinue`, `autoTidy`, `minToolCalls`, `compactCapture`, `compactMinToolCalls`, `host`, `folder`, `vaults`(추가·경로 바꾸기·삭제), `rules`(추가, 접두 경로·vault·folder·`exclusive` 고치기, 삭제), 이 프로젝트의 vault(`projects`), `defaultVault`, 이 프로젝트의 주제(`projectTopics`), 예약 정리(`schedule` 마법사를 연다), 임베딩 검색(14절의 하위 화면).
+    - 값은 설정을 읽을 때와 기존 명령과 같은 기준으로 검사한다. 정수는 0 이상의 안전한 정수, `host`는 `[A-Za-z0-9][A-Za-z0-9._-]{0,62}`, `folder`와 규칙의 folder는 폴더 이름 하나(점으로 시작하지 않는다), 주제는 소문자로 바꾼 뒤 `[a-z0-9][a-z0-9-]{0,47}`, 경로는 절대 경로나 `~`로 시작하는 존재하는 디렉터리, 규칙의 접두 경로는 절대 경로이며 겹치지 않는다. 맞지 않으면 이유를 보여 주고 그 항목에 머문다.
+    - 규칙이 정한 프로젝트에서는 이 프로젝트의 vault를 바꿀 수 없고, `exclusive` vault는 기본 vault와 프로젝트 선택지에 넣지 않는다. 쓰는 곳이 남은 vault를 지우려면 그 위치를 보여 주고 확인을 받는다.
+  - `status`는 `embedding:` 줄도 보여 준다(연결됨·꺼짐·주소 없음·연결할 수 없음 등).
   - `compact on|off`, `compact min <n>`: `compactCapture`와 `compactMinToolCalls`를 바꾼다.
   - `capture`: 압축 전 캡처 턴(12절)을 지금 실행한다. pi의 `/compact`는 12절의 신호를 보내지 않으므로, 직접 압축하기 전에 쓴다.
   - `vault <name>|none|ask`: 현재 프로젝트의 선택을 바꾼다. `ask`는 저장된 선택을 지우고 이 프로젝트만을 위한 vault를 묻는다. 규칙이 정한 프로젝트에서는 바꿀 수 없다.
@@ -357,3 +366,41 @@ lessons/AUTOLEARN.md
 - 프로세스 사이의 잠금이 없으므로, 두 pi 프로세스가 `.autolearn-tidy.json`을 동시에 고치면 한쪽 변경(실행 기록 하나 등)이 사라질 수 있다. 파일은 원자적으로 바뀌므로 깨지지는 않는다.
 - pi가 확장을 불러오기 전에 끝나면(예: `--model`의 모델을 찾지 못함) 실행 기록이 남지 않는다. 담당 기기의 로그(`schedule log`)에만 남고, 다른 기기는 3일 뒤의 경고로 안다. 설정 파일을 읽지 못한 실행도 로그에만 남는다.
 
+## 14. 의미 검색과 임베딩 서버
+
+`lesson_search`(6절)의 선택 기능이다. 작은 HTTP 임베딩 서버(저장소의 `server/`)가 만든 벡터의 코사인 유사도로 교훈을 찾는다. 단어 검색과 의미 검색의 점수를 섞지 않는다(섞은 결과가 의미 검색만 쓴 결과보다 나빴다). 의미 검색이 가능하면 그 순서가 단어 검색의 순서를 대신하고, 불가능하면 6절의 단어 검색으로 답한다.
+
+### 설정: `~/.pi/agent/embedding.json`
+
+```json
+{ "mode": "on", "url": "http://server.example:18765", "timeoutMs": 2000, "snoozeUntil": 1796000000000 }
+```
+
+- `mode`: `"on"`(기본값) 또는 `"off"`. `url`: 서버 주소(기본값은 빈 문자열이며, 비어 있으면 검색하지 않는다). `timeoutMs`: 요청 제한 시간(기본값 2000). `snoozeUntil`(선택): 이 시각까지 처음 질문을 하지 않는다.
+- 파일이 없으면 `{mode: "on", url: "", timeoutMs: 2000}`으로 본다. 올바른 JSON이 아니거나 값이 맞지 않으면 꺼진 것으로 보고 이유를 상태에 남긴다. 읽다가 예외를 던지지 않는다.
+- 쓰기는 잠금 파일, 임시 파일, rename 순서이며 모르는 키를 지우지 않는다.
+- 이 파일을 읽고 쓰는 코드(`embedding.ts`)는 pi-team과 한 파일을 그대로 나눠 쓴다. 그래서 autolearn에만 해당하는 내용을 넣지 않고, 불러오는 것도 node 내장 모듈과 `getAgentDir`로 제한한다.
+
+### 서버 프로토콜
+
+- `GET /health`는 `{name: "eg-embed", version, model, dtype, device, dim, dims, query_prompt, doc_format, ready, error, cache_entries, uptime_sec, pid}`를 돌려준다. 클라이언트는 `name === "eg-embed"`, `dim === 768`, `doc_format`과 `query_prompt`가 있을 때만 쓸 수 있는 서버로 보고, 짧은 질의 하나를 실제로 임베딩해 본다. 서버의 모델, 차원, `doc_format`은 기록해 두었다가 바뀌면 캐시를 버린다. 건강 확인 결과는 10분 동안 재사용한다.
+- `POST /embed`는 `{kind: "query", texts: [...]}` 또는 `{kind: "document", docs: [{title, text}]}`(한 번에 64개까지, 더 많으면 나눠 보낸다)와 선택 인자 `dim`을 받고 `{model, dim, encoding: "f32-b64", vectors, cached, ms}`를 돌려준다. 벡터는 L2 정규화한 little-endian float32의 base64다. 모델을 읽는 동안에는 `503 {error: "loading", retry_after_sec}`를 돌려준다.
+- 교훈 하나는 문서 하나이며, 제목은 `title`, 본문은 `${topic}\n${body}`다.
+
+### 클라이언트 동작
+
+- `embedQueries`와 `embedDocuments`는 실패하면 예외 대신 `undefined`를 돌려주고 상태를 메모리에 남긴다(`off`, `unset`, `ok`, `loading`, `unreachable`, `invalid`). 연결 오류나 시간 초과 뒤에는 5분 동안 그 서버를 부르지 않고, 503이면 `retry_after_sec`를 따른다.
+- 처음 질문은 모드가 켜져 있고 주소가 비어 있으며 하루 미루기 기간이 아니고 UI가 있으며 `PI_SUBAGENT_CHILD`가 `1`이 아닐 때만 한다. `globalThis[Symbol.for("pi.embedding.v1")]`로 한 프로세스에서 한 번만 묻고, 두 번째로 부른 쪽은 첫 질문이 끝나기를 기다린다. autolearn은 세션 시작 때 vault 질문이 끝난 뒤에 부른다. 선택지는 주소 입력(연결을 시험하고, 실패하면 그래도 저장하거나 사용 안 함으로 저장), 사용 안 함, 이번 세션만 건너뛰기(메모리에만 남는다), 하루 동안 묻지 않기(`snoozeUntil = 지금 + 24시간`)다.
+
+### 벡터 캐시
+
+- 경로: `~/.pi/agent/cache/autolearn-embeddings/<vault 디렉터리 realpath의 sha256>.json`. vault 안에는 쓰지 않는다(여러 기기가 동기화하는 위치이기 때문이다).
+- 항목의 키는 sha256(모델, `doc_format`, 제목, 주제, 본문)이다. 교훈이 바뀌면 키가 바뀌므로 `lesson_record`에 따로 훅을 두지 않는다. 모델, 차원, `doc_format`이 바뀌면 파일을 버린다. 더 이상 없는 교훈의 항목은 다음 채우기 때 지운다.
+- 검색할 때 벡터가 없거나 바뀐 교훈이 16개 이하이면 그 자리에서 임베딩한다. 더 많으면 이번에는 단어 검색으로 답하고 백그라운드에서 16개씩 채운다.
+- 한 기기에서 한 vault의 캐시는 한 세션만 채운다. `<해시>.build.lock`에 프로세스 번호를 적고, 주인이 없거나 2분 넘게 갱신이 없으면 낡은 잠금으로 보고 넘겨받는다. 서브에이전트(`PI_SUBAGENT_CHILD=1`)는 캐시를 쓰지도 채우지도 않고 있는 벡터만 쓴다.
+
+### 결과의 첫 줄
+
+- 의미 검색: `검색 방식: 의미 검색 (<모델>) · 교훈 <N>개 중 <M>개 표시`
+- 단어 검색: `검색 방식: 단어 검색 (이유: <이유>)`. 이유는 꺼짐, 주소 없음, 설정 파일 오류, 서버를 쓸 수 없음(5분 대기 포함), 서버가 모델을 읽는 중, 검색할 교훈이 없음, 벡터가 아직 없음(그 자리에서 계산하기엔 많아 백그라운드에서 만드는 중, 다른 세션이 만드는 중, 서브에이전트라 캐시에 없음) 등이다.
+- 결과 개수(기본 8, 최대 20)와 8KB 제한, 빈 query의 제목 목록은 6절 그대로다.

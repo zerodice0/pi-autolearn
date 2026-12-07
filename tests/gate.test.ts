@@ -10,6 +10,7 @@ const repo = path.resolve(import.meta.dir, "..");
 let suiteDir: string;
 let agentDir: string;
 const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+const savedChild = process.env.PI_SUBAGENT_CHILD;
 
 beforeAll(() => {
 	fs.mkdirSync(path.join(repo, ".test-tmp"), { recursive: true });
@@ -18,10 +19,14 @@ beforeAll(() => {
 	fs.mkdirSync(agentDir, { recursive: true });
 	fs.mkdirSync(path.join(suiteDir, "vault"), { recursive: true });
 	process.env.PI_CODING_AGENT_DIR = agentDir;
+	// These tests are about a normal session; a run inside a subagent child would see itself as one.
+	delete process.env.PI_SUBAGENT_CHILD;
 });
 afterAll(() => {
 	if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 	else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+	if (savedChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
+	else process.env.PI_SUBAGENT_CHILD = savedChild;
 	if (suiteDir) fs.rmSync(suiteDir, { recursive: true, force: true });
 });
 

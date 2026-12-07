@@ -1,0 +1,286 @@
+/**
+ * Semantic ranking for `lesson_search`: lessons are ranked by cosine similarity to the query when an
+ * embedding server answers, and by the word match of `searchLessons` otherwise. The two are never
+ * blended. Lesson vectors are cached per host outside the vault (the vault is synced between hosts).
+ */
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import {
+	type EmbeddingInfo,
+	embedDocuments,
+	embedQueries,
+	embeddingStatus,
+	embeddingStatusLine,
+	loadEmbeddingConfig,
+	topK,
+	withFileLockSync,
+} from "./embedding.ts";
+import { type Lesson, type Note, SEARCH_MAX_BYTES, readNotes, searchLessons, searchLimit, show, truncateBytes } from "./lessons.ts";
+
+/** Lessons that are embedded inside a search; more than this are filled in the background. */
+export const INLINE_MAX = 16;
+const BUILD_BATCH = 16;
+const BUILD_TIMEOUT_MS = 30_000;
+const INLINE_MIN_TIMEOUT_MS = 8000;
+/** A build lock whose holder has not touched it for this long is taken over. */
+const BUILD_STALE_MS = 2 * 60 * 1000;
+
+const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+
+// ---------------------------------------------------------------- lesson documents and cache keys
+
+export interface LessonDoc {
+	topic: string;
+	lesson: Lesson;
+	title: string;
+	/** The document text the server embeds: the topic name and the body. */
+	text: string;
+	/** sha256 of (model, doc format, title, topic, body); changes whenever the embedded content or the model does. */
+	key: string;
+}
+
+export function lessonDocs(notes: Note[], info: Pick<EmbeddingInfo, "model" | "docFormat">): LessonDoc[] {
+	return notes.flatMap((n) =>
+		n.lessons.map((l) => ({
+			topic: n.topic,
+			lesson: l,
+			title: l.title,
+			text: `${n.topic}\n${l.body}`,
+			key: sha(JSON.stringify([info.model, info.docFormat, l.title, n.topic, l.body])),
+		})),
+	);
+}
+
+// ---------------------------------------------------------------- vector cache (per host, outside the vault)
+
+interface CacheFile {
+	version: 1;
+	model: string;
+	dim: number;
+	docFormat: string;
+	/** key → base64 little-endian float32 vector */
+	vectors: Record<string, string>;
+}
+
+export function cacheBase(dir: string): string {
+	return path.join(getAgentDir(), "cache", "autolearn-embeddings", sha(dir));
+}
+const cacheFile = (dir: string) => `${cacheBase(dir)}.json`;
+
+const toB64 = (v: Float32Array) => {
+	const buf = Buffer.alloc(v.length * 4);
+	for (let i = 0; i < v.length; i++) buf.writeFloatLE(v[i], i * 4);
+	return buf.toString("base64");
+};
+const fromB64 = (s: string, dim: number): Float32Array | undefined => {
+	const buf = Buffer.from(s, "base64");
+	if (buf.length !== dim * 4) return undefined;
+	const out = new Float32Array(dim);
+	for (let i = 0; i < dim; i++) out[i] = buf.readFloatLE(i * 4);
+	return out;
+};
+
+const fits = (c: CacheFile, info: EmbeddingInfo) => c.version === 1 && c.model === info.model && c.dim === info.dim && c.docFormat === info.docFormat;
+
+function readCacheFile(file: string): CacheFile | undefined {
+	try {
+		const c = JSON.parse(fs.readFileSync(file, "utf8"));
+		return c && typeof c === "object" && c.vectors && typeof c.vectors === "object" ? (c as CacheFile) : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The cached vectors by key. A cache written for another model, dimension or document format is
+ * dropped (deleted unless `readOnly`), so nothing built with the old setup is ever compared with a new query.
+ */
+export function readVectorCache(dir: string, info: EmbeddingInfo, readOnly = false): Map<string, Float32Array> {
+	const file = cacheFile(dir);
+	const c = readCacheFile(file);
+	const out = new Map<string, Float32Array>();
+	if (!c) return out;
+	if (!fits(c, info)) {
+		if (!readOnly) fs.rmSync(file, { force: true });
+		return out;
+	}
+	for (const [k, v] of Object.entries(c.vectors)) {
+		const vec = typeof v === "string" ? fromB64(v, info.dim) : undefined;
+		if (vec) out.set(k, vec);
+	}
+	return out;
+}
+
+/**
+ * Add vectors to the cache file (merged with what another session wrote meanwhile). With `keep`, entries
+ * whose key is not in it are dropped, which removes vectors of lessons that changed or were deleted.
+ */
+export function writeVectors(dir: string, info: EmbeddingInfo, added: Map<string, Float32Array>, keep?: Set<string>): void {
+	const file = cacheFile(dir);
+	withFileLockSync(`${file}.lock`, () => {
+		const old = readCacheFile(file);
+		const vectors: Record<string, string> = old && fits(old, info) ? { ...old.vectors } : {};
+		for (const [k, v] of added) vectors[k] = toB64(v);
+		if (keep) for (const k of Object.keys(vectors)) if (!keep.has(k)) delete vectors[k];
+		const next: CacheFile = { version: 1, model: info.model, dim: info.dim, docFormat: info.docFormat, vectors };
+		const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+		try {
+			fs.writeFileSync(tmp, JSON.stringify(next), { mode: 0o600 });
+			fs.renameSync(tmp, file);
+		} catch (e) {
+			fs.rmSync(tmp, { force: true });
+			throw e;
+		}
+	});
+}
+
+// ---------------------------------------------------------------- one builder per host and vault
+
+const alive = (pid: number) => {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (e: any) {
+		return e?.code === "EPERM";
+	}
+};
+
+/** Take the right to build this vault's cache, or return undefined when another session holds it. */
+function tryBuildLock(dir: string): { touch(): void; release(): void } | undefined {
+	const lock = `${cacheBase(dir)}.build.lock`;
+	fs.mkdirSync(path.dirname(lock), { recursive: true });
+	for (let attempt = 0; attempt < 2; attempt++) {
+		try {
+			const fd = fs.openSync(lock, "wx", 0o600);
+			try {
+				fs.writeSync(fd, `${process.pid}\n`);
+			} finally {
+				fs.closeSync(fd);
+			}
+			return {
+				touch: () => {
+					try {
+						const now = new Date();
+						fs.utimesSync(lock, now, now);
+					} catch {}
+				},
+				release: () => fs.rmSync(lock, { force: true }),
+			};
+		} catch (e: any) {
+			if (e?.code !== "EEXIST") return undefined;
+			try {
+				const pid = Number.parseInt(fs.readFileSync(lock, "utf8"), 10);
+				const age = Date.now() - fs.statSync(lock).mtimeMs;
+				// The holder is gone, or has made no progress for a long time: take the lock over.
+				if (Number.isInteger(pid) && alive(pid) && age < BUILD_STALE_MS) return undefined;
+				fs.rmSync(lock, { force: true });
+			} catch {
+				// The lock vanished or is unreadable: try once more.
+			}
+		}
+	}
+	return undefined;
+}
+
+const building = new Map<string, Promise<void>>();
+
+/** The background build for this vault in this process, if one runs. */
+export const pendingBuild = (dir: string) => building.get(dir);
+
+/**
+ * Start filling the vault's cache in the background: lessons without a vector are embedded in small
+ * batches and saved after each one. Returns false when this process already builds it or another
+ * session on this host holds the build lock. Never throws.
+ */
+function startBuild(dir: string, first: EmbeddingInfo): boolean {
+	if (building.has(dir)) return false;
+	const lock = tryBuildLock(dir);
+	if (!lock) return false;
+	const run = (async () => {
+		let info = first;
+		for (;;) {
+			const docs = lessonDocs(readNotes(dir), info);
+			const keep = new Set(docs.map((d) => d.key));
+			const have = readVectorCache(dir, info);
+			const todo = docs.filter((d) => !have.has(d.key));
+			if (!todo.length) {
+				writeVectors(dir, info, new Map(), keep);
+				return;
+			}
+			const batch = todo.slice(0, BUILD_BATCH);
+			const r = await embedDocuments(batch.map((d) => ({ title: d.title, text: d.text })), { timeoutMs: BUILD_TIMEOUT_MS, batch: BUILD_BATCH });
+			if (!r) return;
+			if (r.info.model !== info.model || r.info.docFormat !== info.docFormat) {
+				info = r.info;
+				continue;
+			}
+			writeVectors(dir, info, new Map(batch.map((d, i) => [d.key, r.vectors[i]] as const)));
+			lock.touch();
+		}
+	})()
+		.catch(() => {})
+		.finally(() => {
+			lock.release();
+			building.delete(dir);
+		});
+	building.set(dir, run);
+	return true;
+}
+
+// ---------------------------------------------------------------- search
+
+const lexicalHead = (reason: string) => `검색 방식: 단어 검색 (이유: ${reason})`;
+
+/**
+ * `searchLessons`, but ranked by embedding similarity when the embedding server is on and answers.
+ * The first line of the answer says which method ran, and why the word search ran when it did.
+ * An empty query lists titles exactly as `searchLessons` does. `child`: this is a subagent child,
+ * which only uses vectors that are already cached and never builds any.
+ */
+export async function searchLessonsSemantic(
+	dir: string,
+	q: { query: string; topic?: string; limit?: number },
+	opts: { child?: boolean } = {},
+): Promise<string> {
+	if (!q.query.trim()) return searchLessons(dir, q);
+	const lexical = (reason: string) => truncateBytes(`${lexicalHead(reason)}\n\n${searchLessons(dir, q)}`, SEARCH_MAX_BYTES);
+	const { config, invalid } = loadEmbeddingConfig();
+	if (invalid) return lexical(`임베딩 설정 파일을 쓸 수 없음: ${invalid}`);
+	if (config.mode !== "on") return lexical("임베딩 검색이 꺼져 있음");
+	if (!config.url) return lexical("임베딩 서버 주소가 설정되지 않음");
+	const query = await embedQueries([q.query]);
+	if (!query) return lexical(`임베딩 서버를 쓸 수 없음: ${embeddingStatusLine(embeddingStatus())}`);
+
+	const topic = q.topic?.trim().toLowerCase() || undefined;
+	const docs = lessonDocs(readNotes(dir), query.info);
+	const scoped = docs.filter((d) => !topic || d.topic === topic || d.topic.startsWith(`${topic}/`));
+	if (!scoped.length) return lexical("검색할 교훈이 없음");
+	const vectors = readVectorCache(dir, query.info, !!opts.child);
+	const missing = scoped.filter((d) => !vectors.has(d.key));
+	if (missing.length) {
+		if (opts.child) return lexical(`교훈 ${missing.length}개의 벡터가 캐시에 없음 (하위 에이전트는 벡터를 만들지 않음)`);
+		if (missing.length > INLINE_MAX) {
+			const started = startBuild(dir, query.info);
+			const progress = started || pendingBuild(dir) ? "백그라운드에서 만드는 중" : "다른 세션이 만드는 중";
+			return lexical(`교훈 ${missing.length}개의 벡터가 아직 없음 (${progress})`);
+		}
+		const r = await embedDocuments(missing.map((d) => ({ title: d.title, text: d.text })), {
+			timeoutMs: Math.max(config.timeoutMs, INLINE_MIN_TIMEOUT_MS),
+		});
+		if (!r) return lexical(`교훈 벡터를 만들지 못함: ${embeddingStatusLine(embeddingStatus())}`);
+		if (r.info.model !== query.info.model || r.info.docFormat !== query.info.docFormat) return lexical("서버의 모델이 도중에 바뀜");
+		const added = new Map(missing.map((d, i) => [d.key, r.vectors[i]] as const));
+		for (const [k, v] of added) vectors.set(k, v);
+		try {
+			writeVectors(dir, query.info, added);
+		} catch {
+			// The answer does not depend on the cache file; the next search tries again.
+		}
+	}
+	const limit = searchLimit(q.limit);
+	const top = topK(query.vectors[0], scoped.map((d) => vectors.get(d.key)!), limit);
+	const head = `검색 방식: 의미 검색 (${query.info.model}) · 교훈 ${scoped.length}개 중 ${top.length}개 표시`;
+	return truncateBytes(`${head}\n\n${top.map((t) => show(scoped[t.index].topic, scoped[t.index].lesson)).join("\n\n")}`, SEARCH_MAX_BYTES);
+}

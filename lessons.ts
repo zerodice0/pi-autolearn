@@ -14,8 +14,9 @@ import * as path from "node:path";
 const SEGMENT = "[a-z0-9][a-z0-9-]{0,47}";
 /** A topic is one name, or `<group>/<name>` for a note in a group directory such as a project's. */
 export const TOPIC_RE = new RegExp(`^${SEGMENT}(?:/${SEGMENT})?$`);
-const SEGMENT_RE = new RegExp(`^${SEGMENT}$`);
-const FOLDER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+/** A project topic name, or one segment of a topic. */
+export const SEGMENT_RE = new RegExp(`^${SEGMENT}$`);
+export const FOLDER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 export const MAX_TITLE = 80;
 export const MAX_BODY = 1000;
 export const MAX_DESCRIPTION = 120;
@@ -122,27 +123,66 @@ export function loadConfig(file: string): Config {
 }
 
 /**
- * Read the raw JSON, apply `mutate`, write it back atomically. Unknown keys are kept.
+ * Run `fn` holding an exclusive lock file that every process using the same config takes. A lock
+ * older than `staleMs` (its holder died) is taken over; a lock that stays busy for `waitMs` throws.
+ */
+function withConfigLock<T>(file: string, fn: () => T, waitMs = 5000, staleMs = 10_000): T {
+	const lock = `${file}.lock`;
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	const deadline = Date.now() + waitMs;
+	for (;;) {
+		try {
+			const fd = fs.openSync(lock, "wx", 0o600);
+			try {
+				fs.writeSync(fd, `${process.pid}\n`);
+			} finally {
+				fs.closeSync(fd);
+			}
+			break;
+		} catch (e: any) {
+			if (e?.code !== "EEXIST") throw e;
+			try {
+				if (Date.now() - fs.statSync(lock).mtimeMs > staleMs) {
+					fs.rmSync(lock, { force: true });
+					continue;
+				}
+			} catch {}
+			if (Date.now() > deadline) throw new Error(`${file}을(를) 다른 프로세스가 고치고 있습니다. 잠시 뒤 다시 시도하세요.`);
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+		}
+	}
+	try {
+		return fn();
+	} finally {
+		fs.rmSync(lock, { force: true });
+	}
+}
+
+/**
+ * Read the raw JSON, apply `mutate`, write it back atomically, all under a cross-process lock so two
+ * sessions changing the config do not lose each other's change. Unknown keys are kept.
  * Refuses to overwrite a file that is not valid JSON.
  */
 export function updateConfig(file: string, mutate: (raw: Raw) => void): Config {
-	const raw = readRawConfig(file);
-	mutate(raw);
-	fs.mkdirSync(path.dirname(file), { recursive: true });
-	const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-	const fd = fs.openSync(tmp, "wx", 0o600); // never reuses an existing path, so the temp is ours to remove
-	try {
+	return withConfigLock(file, () => {
+		const raw = readRawConfig(file);
+		mutate(raw);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+		const fd = fs.openSync(tmp, "wx", 0o600); // never reuses an existing path, so the temp is ours to remove
 		try {
-			fs.writeFileSync(fd, `${JSON.stringify(raw, null, 2)}\n`);
-		} finally {
-			fs.closeSync(fd);
+			try {
+				fs.writeFileSync(fd, `${JSON.stringify(raw, null, 2)}\n`);
+			} finally {
+				fs.closeSync(fd);
+			}
+			fs.renameSync(tmp, file);
+		} catch (e) {
+			fs.rmSync(tmp, { force: true });
+			throw e;
 		}
-		fs.renameSync(tmp, file);
-	} catch (e) {
-		fs.rmSync(tmp, { force: true });
-		throw e;
-	}
-	return parseConfig(raw);
+		return parseConfig(raw);
+	});
 }
 
 /** Set (or clear with `undefined`) the stored vault choice for a project root. */
@@ -763,7 +803,7 @@ function checkBody(body: string) {
 	if (open) throw new Error("body has an unclosed code fence (``` or ~~~); close it.");
 }
 
-function show(topic: string, l: Lesson): string {
+export function show(topic: string, l: Lesson): string {
 	return `### ${topic} › ${l.title}\n${l.meta ? `*${l.meta}*\n` : ""}\n${l.body}`;
 }
 
@@ -1637,9 +1677,12 @@ export function topicLine(t: TopicInfo, cap = MAX_DESCRIPTION): string {
 	return `- ${t.topic} (${t.count})${shown ? ` — ${shown}` : ""}`;
 }
 
+/** Number of results a search returns: the requested `limit` within 1..SEARCH_MAX_LIMIT, default SEARCH_DEFAULT_LIMIT. */
+export const searchLimit = (limit?: number) => Math.min(SEARCH_MAX_LIMIT, Math.max(1, Math.floor(limit ?? SEARCH_DEFAULT_LIMIT)));
+
 export function searchLessons(dir: string, q: { query: string; topic?: string; limit?: number }): string {
 	const topic = q.topic?.trim().toLowerCase() || undefined;
-	const limit = Math.min(SEARCH_MAX_LIMIT, Math.max(1, Math.floor(q.limit ?? SEARCH_DEFAULT_LIMIT)));
+	const limit = searchLimit(q.limit);
 	const terms = [...new Set(q.query.toLowerCase().split(/\s+/).filter(Boolean))];
 	const notes = readNotes(dir, topic);
 	if (!terms.length && topic) {
