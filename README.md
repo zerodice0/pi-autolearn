@@ -149,7 +149,7 @@ pi -ne -e ./index.ts   # 이 확장만 불러와서 실행
 
 순수 로직은 `lessons.ts`에 있고, pi와 연결하는 코드는 `index.ts`에 있습니다. `embedding.ts`는 임베딩 서버 클라이언트이며 pi-team과 같은 파일을 그대로 복사해 쓰므로, 고칠 때는 이 저장소에서 고친 뒤 복사합니다(node 내장 모듈과 `getAgentDir`만 불러옵니다). `semantic.ts`는 의미 검색과 벡터 캐시, `setup.ts`는 `/autolearn setup` 화면입니다.
 
-## 다음 버전에서 바뀐 점
+## 0.14.0에서 바뀐 점
 
 - `lesson_search`에 의미 검색을 추가했습니다. 임베딩 서버(`server/`)를 켜 두면 뜻이 가까운 순서로 찾고, 서버가 없으면 이유를 첫 줄에 적어 단어 검색으로 답합니다.
 - `/autolearn setup`을 추가했습니다. 설정 파일의 모든 항목과 임베딩 검색을 한 화면에서 고칩니다.
