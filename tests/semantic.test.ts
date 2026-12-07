@@ -4,7 +4,7 @@ import { test, expect, beforeAll, afterAll, beforeEach } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import autolearn from "../index.ts";
-import { resetEmbeddingState } from "../embedding.ts";
+import { embeddingStatus, resetEmbeddingState } from "../embedding.ts";
 import { serializeNote, searchLessons, type Note } from "../lessons.ts";
 import { cacheBase, INLINE_MAX, pendingBuild, searchLessonsSemantic } from "../semantic.ts";
 import { fakeServer } from "./fake-embed-server.ts";
@@ -381,4 +381,87 @@ test("wiring: two extensions in one process ask the embedding question once, aft
 	await c.emit("session_start");
 	for (let i = 0; i < 40 && order.length < 2; i++) await Bun.sleep(25);
 	expect(order).toEqual(["vault", "embedding"]);
+});
+
+// ---------------------------------------------------------------- time budget and errors
+
+const MARGIN_MS = 500;
+
+test("budget: a slow document embedding does not stretch a search past timeoutMs; the background build finishes it", async () => {
+	seed(); // 4 lessons: embedded inline when the server is quick
+	const s = fakeServer({ docDelayMs: 1500 });
+	try {
+		useServer(s.url, { timeoutMs: 600 });
+		const t0 = Date.now();
+		const first = await searchLessonsSemantic(dir, { query: "vehicle again" });
+		expect(Date.now() - t0).toBeLessThan(600 + MARGIN_MS);
+		expect(firstLine(first)).toContain("단어 검색");
+		expect(firstLine(first)).toContain("시간 예산 안에 만들지 못함, 백그라운드에서 만드는 중");
+		// Neither queries nor documents were put on hold: the cut-off was the search's own budget.
+		expect(embeddingStatus()).toMatchObject({ state: "ok", retryAt: undefined, docRetryAt: undefined });
+		await pendingBuild(dir);
+		expect(s.docTitles.length).toBeGreaterThanOrEqual(4);
+		const second = await searchLessonsSemantic(dir, { query: "vehicle again" });
+		expect(firstLine(second)).toContain("의미 검색");
+	} finally {
+		s.stop();
+	}
+});
+
+test("budget: a slow query answers by word search within timeoutMs and pauses the server", async () => {
+	seed();
+	const s = fakeServer({ queryDelayMs: 2000 });
+	try {
+		useServer(s.url, { timeoutMs: 500 });
+		const t0 = Date.now();
+		const out = await searchLessonsSemantic(dir, { query: "codesign" });
+		expect(Date.now() - t0).toBeLessThan(500 + MARGIN_MS);
+		expect(firstLine(out)).toContain("단어 검색");
+		expect(firstLine(out)).toContain("5분 뒤 다시 시도");
+	} finally {
+		s.stop();
+	}
+});
+
+test("errors: a failure inside the semantic part answers by word search and names the error", async () => {
+	if (process.getuid?.() === 0) return; // permissions do not stop root
+	seed();
+	const s = fakeServer();
+	const cacheDir = path.dirname(cacheBase(dir));
+	try {
+		useServer(s.url);
+		await searchLessonsSemantic(dir, { query: "vehicle" }); // writes the cache
+		const file = `${cacheBase(dir)}.json`;
+		const c = JSON.parse(fs.readFileSync(file, "utf8"));
+		fs.writeFileSync(file, JSON.stringify({ ...c, model: "older/model" })); // a cache for another model is deleted on read
+		fs.chmodSync(cacheDir, 0o555); // ... which now fails
+		const out = await searchLessonsSemantic(dir, { query: "codesign" });
+		expect(firstLine(out)).toContain("단어 검색 (이유: 의미 검색 오류:");
+		expect(titles(out)).toContain("signing");
+	} finally {
+		fs.chmodSync(cacheDir, 0o755);
+		s.stop();
+	}
+});
+
+test("wiring: only /autolearn status looks at the embedding server; other commands show the cached state", async () => {
+	seed();
+	configure();
+	const s = fakeServer();
+	try {
+		useServer(s.url);
+		const f = fakePi(false);
+		await f.emit("session_start");
+		const handler = f.commands.get("autolearn").handler;
+		const healthCalls = () => s.log.filter((l) => l.path === "/health").length;
+		await handler("min 3", f.ctx);
+		await handler("auto off", f.ctx);
+		expect(healthCalls()).toBe(0);
+		expect(f.notes.at(-1)).toContain("embedding: ");
+		await handler("status", f.ctx);
+		expect(healthCalls()).toBe(1);
+		expect(f.notes.at(-1)).toMatch(/embedding: 연결됨/);
+	} finally {
+		s.stop();
+	}
 });

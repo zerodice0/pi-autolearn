@@ -4,8 +4,6 @@
 <dict>
 	<key>EnvironmentVariables</key>
 	<dict>
-		<key>EG_DEVICE</key>
-		<string>mps</string>
 		<key>EG_DTYPE</key>
 		<string>bfloat16</string>
 		<key>EG_IDLE_MIN</key>

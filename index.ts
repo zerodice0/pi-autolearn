@@ -95,7 +95,7 @@ import {
 	withRun,
 } from "./schedule.ts";
 import { scheduleWizard } from "./wizard.ts";
-import { ensureEmbeddingChoice, embeddingStatus, embeddingStatusLine, probeEmbedding } from "./embedding.ts";
+import { ensureEmbeddingChoice, embeddingStatus, embeddingStatusLine, probeEmbedding, registerEmbeddingPrompter } from "./embedding.ts";
 import { searchLessonsSemantic } from "./semantic.ts";
 import { autolearnSetup } from "./setup.ts";
 
@@ -170,7 +170,12 @@ title <=80 chars; body <=1000 chars, Korean, 3-8 lines, self-contained (what, wh
 
 type State = Exclude<Resolution, { kind: "ask" }>;
 
+/** autolearn asks about the embedding server after its own dialogs, so it outranks other extensions that carry embedding.ts. */
+const EMBEDDING_PROMPTER = "pi-autolearn";
+const EMBEDDING_PROMPTER_PRIORITY = 100;
+
 export default function autolearn(pi: ExtensionAPI) {
+	registerEmbeddingPrompter(EMBEDDING_PROMPTER, EMBEDDING_PROMPTER_PRIORITY);
 	// One line above the editor when the checkout moved past the code this process loaded.
 	watchUpdates(pi, "pi-autolearn");
 	const configPath = () => path.join(getAgentDir(), "autolearn.json");
@@ -685,7 +690,7 @@ export default function autolearn(pi: ExtensionAPI) {
 			else if (ctx.hasUI && !child) await reconcileTimers(ctx).catch(() => {});
 			// `ask` returns at once when another vault dialog is open; wait for it before the next dialog.
 			while (asking && gen === generation) await new Promise((r) => setTimeout(r, 200));
-			if (gen === generation && ctx.hasUI && !child) await ensureEmbeddingChoice(ctx);
+			if (gen === generation && ctx.hasUI && !child) await ensureEmbeddingChoice(ctx, EMBEDDING_PROMPTER);
 		})().catch(() => {});
 	});
 
@@ -916,11 +921,14 @@ export default function autolearn(pi: ExtensionAPI) {
 	};
 
 	/** This project's topic, keeping a legacy `proj-<slug>` name while only that one exists in the vault. */
-	const currentTopic = (): string => {
+	const topicsInVault = (): string[] => {
 		const s = on();
 		const read = s && checkDirs(s.vaultPath, s.dir)?.dir;
-		return projectTopic(root, cfg.projectTopics, read ? cache.list(read).map((t) => t.topic) : []);
+		return read ? cache.list(read).map((t) => t.topic) : [];
 	};
+	const currentTopic = (): string => projectTopic(root, cfg.projectTopics, topicsInVault());
+	/** The topic `/autolearn topic default` goes back to: what the project gets without a stored name. */
+	const defaultTopic = (): string => projectTopic(root, {}, topicsInVault());
 
 	const status = (): string => {
 		const lines = [`project: ${root}`];
@@ -1164,8 +1172,9 @@ export default function autolearn(pi: ExtensionAPI) {
 			root = projectRoot(ctx.cwd);
 			try {
 				refresh();
+				let probe = false;
 				if (verb === "status" && !arg) {
-					// just report
+					probe = true; // only report, with a fresh look at the embedding server
 				} else if (verb === "setup" && !arg) {
 					if (!ctx.hasUI) {
 						ctx.ui.notify("설정 화면은 UI가 있는 세션에서만 열 수 있습니다. 개별 명령은 /autolearn 사용법을 보세요.", "warning");
@@ -1176,6 +1185,7 @@ export default function autolearn(pi: ExtensionAPI) {
 						root,
 						vaults: (c) => discoverVaults(c),
 						projectTopic: currentTopic,
+						defaultTopic,
 						changed: () => void refresh(),
 						schedule: async () => {
 							refresh();
@@ -1324,7 +1334,7 @@ export default function autolearn(pi: ExtensionAPI) {
 					ctx.ui.notify(USAGE, "warning");
 					return;
 				}
-				await probeEmbedding();
+				if (probe) await probeEmbedding();
 				ctx.ui.notify(status(), "info");
 			} catch (e) {
 				ctx.ui.notify(`autolearn: ${e instanceof Error ? e.message : String(e)}`, "error");

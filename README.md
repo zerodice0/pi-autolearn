@@ -85,7 +85,7 @@ server/install.sh --listen 127.0.0.1,192.0.2.7 --port 18765   # 같은 사설망
 ```
 
 - 설치 스크립트는 `uv`로 가상환경(Linux는 CPU 전용 torch, macOS는 기본 torch)을 만들고 모델을 내려받은 다음, systemd 사용자 유닛(Linux)이나 LaunchAgent(macOS)를 씁니다. 아무것도 시작하지 않으며, 마지막에 시작 명령을 알려 줍니다. 서비스 파일 템플릿은 `server/systemd/`와 `server/launchd/`에 있습니다.
-- 서버에는 로그인이 없습니다. 사설망처럼 믿을 수 있는 네트워크에서만 `127.0.0.1`이 아닌 주소로 열고, 그 주소에 닿는 사람은 누구나 서버를 쓸 수 있다고 생각하세요.
+- 서버에는 로그인이 없고 토큰도 없습니다. 서버가 열린 주소가 곧 접근 제어이므로, 이 기기에서만 쓰면 `127.0.0.1`에, 다른 기기도 쓰면 VPN 같은 사설망의 주소에 여세요. 그 주소에 닿는 사람은 누구나 서버를 쓸 수 있습니다. IPv6 주소(예: `::1`)도 쓸 수 있고 systemd 유닛에는 `[::1]:18765`로 적힙니다. `--dir`에는 영문·숫자·`. _ / -`만 쓸 수 있고, 장치는 서버가 알아서 고릅니다(CUDA, MPS, CPU 순).
 - 프로토콜: `GET /health`는 `{name: "eg-embed", model, dim, doc_format, query_prompt, ready, …}`를, `POST /embed`는 `{kind: "query", texts}` 또는 `{kind: "document", docs: [{title, text}]}`(한 번에 64개까지)를 받아 L2 정규화된 float32 벡터를 base64로 돌려줍니다.
 
 ### 클라이언트 설정

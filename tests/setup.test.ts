@@ -71,6 +71,7 @@ function harness(answers: Answer[], extra: Partial<SetupEnv> = {}) {
 		root: PROJECT,
 		vaults: (cfg) => Object.fromEntries(Object.entries(cfg.vaults).map(([k, v]) => [k, v])),
 		projectTopic: () => projectTopic(PROJECT, loadConfig(file).projectTopics),
+		defaultTopic: () => projectTopic(PROJECT, {}),
 		changed: () => void calls.changed++,
 		schedule: async () => void calls.schedule++,
 		embedding: async () => (calls.embedding++, "back"),
@@ -226,6 +227,64 @@ test("rules: the first state after adding keeps folder and exclusive", async () 
 	await h.run();
 	expect(read().rules).toEqual([{ prefix: "/work", vault: "work-docs", folder: "team-notes", exclusive: true }]);
 	expect(parseConfig(read()).rules).toEqual([{ prefix: "/work", vault: "work-docs", folder: "team-notes", exclusive: true }]);
+});
+
+test("rules: an edit changes only the edited field and keeps unknown keys and entries parseConfig drops", async () => {
+	const dropped = { note: "no prefix, dropped by parseConfig" };
+	const a = { prefix: "/a", vault: "work-docs", folder: "f", extra: { keep: true } };
+	const b = { prefix: "/b", vault: "work-docs", legacy: 1 };
+	write({ vaults: { "work-docs": vaultA, "personal-notes": vaultB }, rules: [dropped, a, "junk", b] });
+	const h = harness([
+		pick("rules"),
+		pick("/b →"), pick("vault"), pick("personal-notes"),
+		pick("/a →"), pick("exclusive"), pick("exclusive: "),
+		pick("/a →"), pick("폴더"), type(""),
+		pick("← 뒤로"),
+		"닫기",
+	]);
+	await h.run();
+	expect(read().rules).toEqual([dropped, { prefix: "/a", vault: "work-docs", exclusive: true, extra: { keep: true } }, "junk", { prefix: "/b", vault: "personal-notes", legacy: 1 }]);
+	const d = harness([pick("rules"), pick("/a →"), pick("삭제"), pick("지우기"), pick("← 뒤로"), "닫기"]);
+	await d.run();
+	expect(read().rules).toEqual([dropped, "junk", { prefix: "/b", vault: "personal-notes", legacy: 1 }]);
+});
+
+test("rules: an edit is refused when another session moved the rule meanwhile", async () => {
+	const rules = [{ prefix: "/a", vault: "work-docs" }, { prefix: "/b", vault: "work-docs" }];
+	write({ vaults: { "work-docs": vaultA }, rules });
+	const moved = [rules[1], rules[0]];
+	const h = harness([
+		pick("rules"), pick("/a →"), pick("접두 경로"),
+		() => (write({ vaults: { "work-docs": vaultA }, rules: moved }), "/a2"),
+		pick("← 뒤로"),
+		"닫기",
+	]);
+	await h.run();
+	expect(read().rules).toEqual(moved);
+	const titles = h.asked.filter((a) => a.title.startsWith("rules")).map((a) => a.title);
+	expect(titles.at(-1)).toContain("바뀌었거나 옮겨져 적용하지 않았습니다");
+	// A delete of a moved rule is refused the same way.
+	write({ rules });
+	const d = harness([pick("rules"), pick("/b →"), pick("삭제"), () => (write({ rules: [rules[1]] }), "지우기"), pick("← 뒤로"), "닫기"]);
+	await d.run();
+	expect(read().rules).toEqual([rules[1]]);
+});
+
+test("project topic: the shown default ignores the stored name, and typing default resets like /autolearn topic default", async () => {
+	write({ projectTopics: { [PROJECT]: "custom", "/other": "x" } });
+	const h = harness([pick("이 프로젝트의 주제"), pick("바꾸기"), type("Default"), pick("이 프로젝트의 주제"), pick("← 뒤로"), "닫기"]);
+	await h.run();
+	const topicMenu = h.asked.filter((a) => a.kind === "select" && a.title.startsWith("이 프로젝트의 주제:"));
+	expect(topicMenu[0].title).toBe("이 프로젝트의 주제: custom");
+	expect(topicMenu[0].options).toContain("기본값으로 되돌리기 (project-proj)");
+	expect(read().projectTopics).toEqual({ "/other": "x" });
+	expect(menu(h, 1).options).toContain("이 프로젝트의 주제: project-proj (기본)");
+	expect(topicMenu[1].title).toBe("이 프로젝트의 주제: project-proj (기본값)");
+	// "default" is not stored as a topic name.
+	write({});
+	const g = harness([pick("이 프로젝트의 주제"), pick("바꾸기"), type("default"), "닫기"]);
+	await g.run();
+	expect(read()).toEqual({ projectTopics: {} });
 });
 
 test("this project's vault and the default vault: choices come from the vault list; a rule blocks the project choice", async () => {

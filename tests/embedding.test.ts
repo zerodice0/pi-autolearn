@@ -4,8 +4,9 @@ import { test, expect, beforeAll, afterAll, beforeEach } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
-	checkHealth, cosine, embedDocuments, embedQueries, embeddingConfigPath, embeddingSettings, embeddingStatus, embeddingStatusLine,
-	ensureEmbeddingChoice, loadEmbeddingConfig, normalizeServerUrl, resetEmbeddingState, topK, updateEmbeddingConfig, type EmbeddingUI,
+	checkHealth, cosine, DOC_RETRY_MS, embedDocuments, embedQueries, embeddingConfigPath, embeddingSettings, embeddingStatus, embeddingStatusLine,
+	ensureEmbeddingChoice, loadEmbeddingConfig, normalizeServerUrl, registerEmbeddingPrompter, resetEmbeddingState, topK, tryLockFile,
+	UNREACHABLE_BACKOFF_MS, updateEmbeddingConfig, withFileLockSync, type EmbeddingUI,
 } from "../embedding.ts";
 import { encode, fakeServer } from "./fake-embed-server.ts";
 
@@ -436,4 +437,161 @@ test("settings screen: an invalid file is reported and not overwritten", async (
 	]);
 	expect(await embeddingSettings(q.ui)).toBe("back");
 	expect(fs.readFileSync(embeddingConfigPath(), "utf8")).toBe("{broken");
+});
+
+// ---------------------------------------------------------------- time budget
+
+const DOCS = [{ title: "a", text: "car" }, { title: "b", text: "build" }];
+
+test("deadline: /health and /embed of one query call share timeoutMs", async () => {
+	const s = fakeServer({ healthDelayMs: 400, queryDelayMs: 400 });
+	try {
+		writeConfig({ mode: "on", url: s.url, timeoutMs: 600 });
+		const t0 = Date.now();
+		expect(await embedQueries(["car"])).toBeUndefined();
+		// Each answer alone fits in 600 ms; together they do not, and the call ends at the deadline.
+		expect(Date.now() - t0).toBeLessThan(900);
+		expect(embeddingStatus()).toMatchObject({ state: "unreachable" });
+		expect(embeddingStatus().retryAt! - Date.now()).toBeGreaterThan(UNREACHABLE_BACKOFF_MS - 5000);
+	} finally {
+		s.stop();
+	}
+});
+
+test("deadline: deadlineMs bounds a document call without holding the server against the timeout", async () => {
+	const s = fakeServer({ docDelayMs: 1500 });
+	try {
+		writeConfig({ mode: "on", url: s.url, timeoutMs: 600 });
+		expect((await embedQueries(["car"]))?.vectors).toHaveLength(1);
+		const t0 = Date.now();
+		expect(await embedDocuments(DOCS, { deadlineMs: 300, timeoutMs: 30_000 })).toBeUndefined();
+		expect(Date.now() - t0).toBeLessThan(700);
+		// The caller's own deadline is not the server's fault: neither queries nor documents are paused.
+		expect(embeddingStatus()).toMatchObject({ state: "ok", retryAt: undefined, docRetryAt: undefined });
+		expect(await embedQueries(["car"])).toBeDefined();
+		const before = s.embedRequests().length;
+		expect(await embedDocuments(DOCS, { deadlineMs: 300 })).toBeUndefined();
+		expect(s.embedRequests().length).toBe(before + 1);
+	} finally {
+		s.stop();
+	}
+});
+
+test("deadline: a document timeout pauses documents for a short while, not queries", async () => {
+	const s = fakeServer({ docDelayMs: 1200 });
+	try {
+		writeConfig({ mode: "on", url: s.url, timeoutMs: 600 });
+		expect(await embedQueries(["car"])).toBeDefined();
+		expect(await embedDocuments(DOCS, { timeoutMs: 300 })).toBeUndefined();
+		const st = embeddingStatus();
+		expect(st.state).toBe("ok");
+		expect(st.retryAt).toBeUndefined();
+		expect(st.docRetryAt! - Date.now()).toBeGreaterThan(DOC_RETRY_MS - 2000);
+		expect(st.docRetryAt! - Date.now()).toBeLessThanOrEqual(DOC_RETRY_MS);
+		expect(embeddingStatusLine(st)).toContain("문서 임베딩이 느려");
+		// Queries keep working; documents are not even tried until the pause is over.
+		expect((await embedQueries(["car"]))?.vectors).toHaveLength(1);
+		const requests = s.embedRequests().length;
+		expect(await embedDocuments(DOCS, { timeoutMs: 5000 })).toBeUndefined();
+		expect(s.embedRequests().length).toBe(requests);
+		// A document request that succeeds ends the pause.
+		resetEmbeddingState(s.url);
+		s.opt.docDelayMs = 0;
+		expect((await embedDocuments(DOCS))?.vectors).toHaveLength(2);
+		expect(embeddingStatus().docRetryAt).toBeUndefined();
+	} finally {
+		s.stop();
+	}
+});
+
+test("deadline: a refused connection and a query timeout still pause everything for the long backoff", async () => {
+	const s = fakeServer();
+	const url = s.url;
+	s.stop();
+	writeConfig({ mode: "on", url, timeoutMs: 300 });
+	expect(await embedDocuments(DOCS)).toBeUndefined();
+	const st = embeddingStatus();
+	expect(st.state).toBe("unreachable");
+	expect(st.retryAt! - Date.now()).toBeGreaterThan(UNREACHABLE_BACKOFF_MS - 5000);
+	expect(await embedQueries(["car"])).toBeUndefined();
+});
+
+// ---------------------------------------------------------------- who asks
+
+test("prompters: only the highest priority asks; the first registered wins a tie; others return at once", async () => {
+	registerEmbeddingPrompter("team", 10);
+	registerEmbeddingPrompter("autolearn", 100);
+	registerEmbeddingPrompter("third", 100);
+	const ui = queuedUI(["이번 세션은 건너뛰기"]);
+	await ensureEmbeddingChoice(ctxWith(ui.ui), "team");
+	await ensureEmbeddingChoice(ctxWith(ui.ui), "third");
+	await ensureEmbeddingChoice(ctxWith(ui.ui));
+	expect(ui.asked).toHaveLength(0);
+	await ensureEmbeddingChoice(ctxWith(ui.ui), "autolearn");
+	expect(ui.asked).toHaveLength(1);
+	// Answered: nobody asks again in this process.
+	await ensureEmbeddingChoice(ctxWith(ui.ui), "autolearn");
+	await ensureEmbeddingChoice(ctxWith(ui.ui), "team");
+	expect(ui.asked).toHaveLength(1);
+});
+
+test("prompters: a lower priority name waits for nothing, and the owner can change by registering again", async () => {
+	registerEmbeddingPrompter("team", 10);
+	registerEmbeddingPrompter("autolearn", 5);
+	const first = queuedUI(["이번 세션은 건너뛰기"]);
+	await ensureEmbeddingChoice(ctxWith(first.ui), "autolearn");
+	expect(first.asked).toHaveLength(0); // team (10) outranks autolearn (5)
+	registerEmbeddingPrompter("autolearn", 50);
+	await ensureEmbeddingChoice(ctxWith(first.ui), "team");
+	expect(first.asked).toHaveLength(0);
+	await ensureEmbeddingChoice(ctxWith(first.ui), "autolearn");
+	expect(first.asked).toHaveLength(1);
+});
+
+// ---------------------------------------------------------------- lock files
+
+test("lock: a stale lock is taken over by renaming, and a holder releases only its own token", () => {
+	const file = path.join(agentDir, "x.lock");
+	const first = tryLockFile(file, () => false)!;
+	expect(first).toBeDefined();
+	const [pid, token] = fs.readFileSync(file, "utf8").trim().split("\n");
+	expect(Number(pid)).toBe(process.pid);
+	expect(token).toMatch(/^[0-9a-f]{24}$/);
+	expect(tryLockFile(file, () => false)).toBeUndefined(); // busy
+	// The lock goes stale and another holder takes it over.
+	const second = tryLockFile(file, () => true)!;
+	expect(second).toBeDefined();
+	expect(fs.readdirSync(agentDir).filter((f) => f.includes(".stale."))).toEqual([]);
+	// The first holder wakes up late: its release and touch must not hurt the new holder.
+	first.touch();
+	first.release();
+	expect(fs.existsSync(file)).toBe(true);
+	expect(tryLockFile(file, () => false)).toBeUndefined();
+	second.release();
+	expect(fs.existsSync(file)).toBe(false);
+});
+
+test("lock: taking over puts back a lock that was replaced after it was judged stale", () => {
+	const file = path.join(agentDir, "y.lock");
+	fs.writeFileSync(file, "999999\nold-token\n");
+	// While the taker decides, another process already took over and wrote a live lock.
+	const got = tryLockFile(file, () => {
+		fs.writeFileSync(file, `${process.pid}\nlive-token\n`);
+		return true;
+	});
+	expect(got).toBeUndefined();
+	expect(fs.readFileSync(file, "utf8")).toBe(`${process.pid}\nlive-token\n`);
+	expect(fs.readdirSync(agentDir).filter((f) => f.includes(".stale."))).toEqual([]);
+});
+
+test("lock: withFileLockSync waits, takes over an old lock and removes only its own", () => {
+	const file = path.join(agentDir, "z.lock");
+	fs.writeFileSync(file, "999999\nold\n");
+	const old = new Date(Date.now() - 60_000);
+	fs.utimesSync(file, old, old);
+	expect(withFileLockSync(file, () => fs.existsSync(file), { staleMs: 1000 })).toBe(true);
+	expect(fs.existsSync(file)).toBe(false);
+	fs.writeFileSync(file, `${process.pid}\nbusy\n`);
+	expect(() => withFileLockSync(file, () => 1, { waitMs: 100 })).toThrow("다른 프로세스");
+	expect(fs.readFileSync(file, "utf8")).toBe(`${process.pid}\nbusy\n`);
 });

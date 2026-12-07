@@ -11,8 +11,8 @@
 # --units-dir writes the service files there instead of the per-user systemd/launchd folder;
 # --skip-venv only writes the service files (no virtualenv, no model).
 #
-# The server has no login. Listen on a non-loopback address only on a network you trust (for example
-# a private VPN); anyone who can reach the port can use the server.
+# The server has no login: the address it listens on is the access control. Listen on loopback, or
+# on the address of a private network such as a VPN; anyone who can reach the port can use the server.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -40,6 +40,7 @@ while [ $# -gt 0 ]; do
 	esac
 done
 
+case "$DIR" in ''|*[!A-Za-z0-9._/-]*) die "--dir may only contain letters, digits and . _ / - (it is written into the service files): $DIR" ;; esac
 case "$PORT" in ''|*[!0-9]*) die "--port must be a number" ;; esac
 [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || die "--port must be 1-65535"
 for addr in ${LISTEN//,/ }; do
@@ -75,6 +76,10 @@ PYEOF
 	fi
 fi
 
+hostport() { # ADDR -> ADDR:PORT, with an IPv6 address in brackets
+	case "$1" in *:*) printf '[%s]:%s' "$1" "$PORT" ;; *) printf '%s:%s' "$1" "$PORT" ;; esac
+}
+
 render() { # render TEMPLATE OUTPUT: replace the @NAME@ placeholders
 	local text
 	text="$(<"$1")"
@@ -91,7 +96,7 @@ if [ "$OS" = "Linux" ]; then
 	UNITS="${UNITS_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}"
 	LISTEN_LINES=""
 	for addr in ${LISTEN//,/ }; do
-		LISTEN_LINES+="ListenStream=$addr:$PORT"$'\n'
+		LISTEN_LINES+="ListenStream=$(hostport "$addr")"$'\n'
 	done
 	LISTEN_LINES="${LISTEN_LINES%$'\n'}"
 	render "$HERE/systemd/eg-embed.socket.in" "$UNITS/eg-embed.socket"
@@ -106,7 +111,7 @@ exits after 15 idle minutes):
   # to keep it available after logout:  loginctl enable-linger "\$USER"
 
 Then point pi at it:  /autolearn setup  ->  임베딩 검색  (or write the url into the agent dir's embedding.json)
-  e.g. http://${LISTEN%%,*}:$PORT
+  e.g. http://$(hostport "${LISTEN%%,*}")
 MSG
 else
 	LABEL="dev.pi-autolearn.eg-embed"
@@ -127,6 +132,6 @@ exits after 15 idle minutes):
   # to remove it later:  launchctl bootout gui/\$(id -u)/$LABEL
 
 Then point pi at it:  /autolearn setup  ->  임베딩 검색  (or write the url into the agent dir's embedding.json)
-  e.g. http://${LISTEN%%,*}:$PORT
+  e.g. http://$(hostport "${LISTEN%%,*}")
 MSG
 fi

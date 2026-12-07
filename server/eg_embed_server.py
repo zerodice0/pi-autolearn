@@ -30,7 +30,6 @@ MODEL_ID = os.environ.get("EG_MODEL", "google/embeddinggemma-2")
 THREADS = int(os.environ.get("EG_THREADS", "4"))
 IDLE_SEC = float(os.environ.get("EG_IDLE_MIN", "15")) * 60
 CACHE_DB = os.path.expanduser(os.environ.get("EG_CACHE", "~/.cache/eg-embed/cache.sqlite"))
-TOKEN = os.environ.get("EG_TOKEN", "")
 DTYPE = os.environ.get("EG_DTYPE", "bfloat16")
 DEVICE = os.environ.get("EG_DEVICE") or None  # None lets sentence-transformers pick (cuda, mps, cpu)
 MAX_ITEMS = 64
@@ -177,12 +176,6 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def authorised(self):
-        if TOKEN and self.headers.get("Authorization") != f"Bearer {TOKEN}":
-            self.reply(401, {"error": "unauthorised"})
-            return False
-        return True
-
     def handle_one_request(self):
         with state_lock:
             state["inflight"] += 1
@@ -197,8 +190,6 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path != "/health":
             return self.reply(404, {"error": "not found"})
-        if not self.authorised():
-            return
         self.reply(
             200,
             {
@@ -222,8 +213,6 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path != "/embed":
             return self.reply(404, {"error": "not found"})
-        if not self.authorised():
-            return
         n = int(self.headers.get("Content-Length") or 0)
         if n <= 0 or n > MAX_BODY:
             return self.reply(413, {"error": f"body must be 1..{MAX_BODY} bytes"})

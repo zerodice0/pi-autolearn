@@ -14,6 +14,8 @@ import {
 	embeddingStatus,
 	embeddingStatusLine,
 	loadEmbeddingConfig,
+	type LockFile,
+	tryLockFile,
 	topK,
 	withFileLockSync,
 } from "./embedding.ts";
@@ -23,7 +25,10 @@ import { type Lesson, type Note, SEARCH_MAX_BYTES, readNotes, searchLessons, sea
 export const INLINE_MAX = 16;
 const BUILD_BATCH = 16;
 const BUILD_TIMEOUT_MS = 30_000;
-const INLINE_MIN_TIMEOUT_MS = 8000;
+/** Less than this left of a search's time budget is not worth a document request. */
+const INLINE_MIN_LEFT_MS = 250;
+/** How long a search may wait for the cache file lock before it answers without saving vectors. */
+const INLINE_LOCK_WAIT_MS = 1000;
 /** A build lock whose holder has not touched it for this long is taken over. */
 const BUILD_STALE_MS = 2 * 60 * 1000;
 
@@ -117,7 +122,7 @@ export function readVectorCache(dir: string, info: EmbeddingInfo, readOnly = fal
  * Add vectors to the cache file (merged with what another session wrote meanwhile). With `keep`, entries
  * whose key is not in it are dropped, which removes vectors of lessons that changed or were deleted.
  */
-export function writeVectors(dir: string, info: EmbeddingInfo, added: Map<string, Float32Array>, keep?: Set<string>): void {
+export function writeVectors(dir: string, info: EmbeddingInfo, added: Map<string, Float32Array>, keep?: Set<string>, waitMs?: number): void {
 	const file = cacheFile(dir);
 	withFileLockSync(`${file}.lock`, () => {
 		const old = readCacheFile(file);
@@ -133,7 +138,7 @@ export function writeVectors(dir: string, info: EmbeddingInfo, added: Map<string
 			fs.rmSync(tmp, { force: true });
 			throw e;
 		}
-	});
+	}, { waitMs });
 }
 
 // ---------------------------------------------------------------- one builder per host and vault
@@ -148,40 +153,13 @@ const alive = (pid: number) => {
 };
 
 /** Take the right to build this vault's cache, or return undefined when another session holds it. */
-function tryBuildLock(dir: string): { touch(): void; release(): void } | undefined {
-	const lock = `${cacheBase(dir)}.build.lock`;
-	fs.mkdirSync(path.dirname(lock), { recursive: true });
-	for (let attempt = 0; attempt < 2; attempt++) {
-		try {
-			const fd = fs.openSync(lock, "wx", 0o600);
-			try {
-				fs.writeSync(fd, `${process.pid}\n`);
-			} finally {
-				fs.closeSync(fd);
-			}
-			return {
-				touch: () => {
-					try {
-						const now = new Date();
-						fs.utimesSync(lock, now, now);
-					} catch {}
-				},
-				release: () => fs.rmSync(lock, { force: true }),
-			};
-		} catch (e: any) {
-			if (e?.code !== "EEXIST") return undefined;
-			try {
-				const pid = Number.parseInt(fs.readFileSync(lock, "utf8"), 10);
-				const age = Date.now() - fs.statSync(lock).mtimeMs;
-				// The holder is gone, or has made no progress for a long time: take the lock over.
-				if (Number.isInteger(pid) && alive(pid) && age < BUILD_STALE_MS) return undefined;
-				fs.rmSync(lock, { force: true });
-			} catch {
-				// The lock vanished or is unreadable: try once more.
-			}
-		}
+function tryBuildLock(dir: string): LockFile | undefined {
+	// The holder is gone, or has made no progress for a long time: the lock is taken over.
+	try {
+		return tryLockFile(`${cacheBase(dir)}.build.lock`, ({ pid, ageMs }) => !(pid !== undefined && alive(pid) && ageMs < BUILD_STALE_MS));
+	} catch {
+		return undefined;
 	}
-	return undefined;
 }
 
 const building = new Map<string, Promise<void>>();
@@ -238,6 +216,11 @@ const lexicalHead = (reason: string) => `검색 방식: 단어 검색 (이유: $
  * The first line of the answer says which method ran, and why the word search ran when it did.
  * An empty query lists titles exactly as `searchLessons` does. `child`: this is a subagent child,
  * which only uses vectors that are already cached and never builds any.
+ *
+ * The call is bounded by the settings' `timeoutMs`: the query embedding, and any lesson embedding done
+ * inline, share that one budget. Lessons that cannot be embedded within what is left are embedded by
+ * a background build while this search answers with the word match. Any error in the semantic part
+ * also answers with the word match, naming the error.
  */
 export async function searchLessonsSemantic(
 	dir: string,
@@ -246,11 +229,25 @@ export async function searchLessonsSemantic(
 ): Promise<string> {
 	if (!q.query.trim()) return searchLessons(dir, q);
 	const lexical = (reason: string) => truncateBytes(`${lexicalHead(reason)}\n\n${searchLessons(dir, q)}`, SEARCH_MAX_BYTES);
+	try {
+		return await semanticAnswer(dir, q, opts, lexical);
+	} catch (e: any) {
+		return lexical(`의미 검색 오류: ${e?.message ?? e}`);
+	}
+}
+
+async function semanticAnswer(
+	dir: string,
+	q: { query: string; topic?: string; limit?: number },
+	opts: { child?: boolean },
+	lexical: (reason: string) => string,
+): Promise<string> {
+	const t0 = Date.now();
 	const { config, invalid } = loadEmbeddingConfig();
 	if (invalid) return lexical(`임베딩 설정 파일을 쓸 수 없음: ${invalid}`);
 	if (config.mode !== "on") return lexical("임베딩 검색이 꺼져 있음");
 	if (!config.url) return lexical("임베딩 서버 주소가 설정되지 않음");
-	const query = await embedQueries([q.query]);
+	const query = await embedQueries([q.query], { deadlineMs: config.timeoutMs });
 	if (!query) return lexical(`임베딩 서버를 쓸 수 없음: ${embeddingStatusLine(embeddingStatus())}`);
 
 	const topic = q.topic?.trim().toLowerCase() || undefined;
@@ -261,20 +258,26 @@ export async function searchLessonsSemantic(
 	const missing = scoped.filter((d) => !vectors.has(d.key));
 	if (missing.length) {
 		if (opts.child) return lexical(`교훈 ${missing.length}개의 벡터가 캐시에 없음 (하위 에이전트는 벡터를 만들지 않음)`);
-		if (missing.length > INLINE_MAX) {
+		const background = (why: string) => {
 			const started = startBuild(dir, query.info);
 			const progress = started || pendingBuild(dir) ? "백그라운드에서 만드는 중" : "다른 세션이 만드는 중";
-			return lexical(`교훈 ${missing.length}개의 벡터가 아직 없음 (${progress})`);
+			return lexical(`교훈 ${missing.length}개의 벡터가 아직 없음 (${why ? `${why}, ` : ""}${progress})`);
+		};
+		if (missing.length > INLINE_MAX) return background("");
+		const left = config.timeoutMs - (Date.now() - t0);
+		if (left < INLINE_MIN_LEFT_MS) return background("이 검색의 시간 예산을 다 씀");
+		const r = await embedDocuments(missing.map((d) => ({ title: d.title, text: d.text })), { deadlineMs: left });
+		if (!r) {
+			const st = embeddingStatus();
+			// Server paused: nothing to start now. Otherwise the budget ran out, so the background build takes over.
+			if (st.retryAt || st.docRetryAt || st.state === "unreachable" || st.state === "invalid") return lexical(`교훈 벡터를 만들지 못함: ${embeddingStatusLine(st)}`);
+			return background("시간 예산 안에 만들지 못함");
 		}
-		const r = await embedDocuments(missing.map((d) => ({ title: d.title, text: d.text })), {
-			timeoutMs: Math.max(config.timeoutMs, INLINE_MIN_TIMEOUT_MS),
-		});
-		if (!r) return lexical(`교훈 벡터를 만들지 못함: ${embeddingStatusLine(embeddingStatus())}`);
 		if (r.info.model !== query.info.model || r.info.docFormat !== query.info.docFormat) return lexical("서버의 모델이 도중에 바뀜");
 		const added = new Map(missing.map((d, i) => [d.key, r.vectors[i]] as const));
 		for (const [k, v] of added) vectors.set(k, v);
 		try {
-			writeVectors(dir, query.info, added);
+			writeVectors(dir, query.info, added, undefined, INLINE_LOCK_WAIT_MS);
 		} catch {
 			// The answer does not depend on the cache file; the next search tries again.
 		}

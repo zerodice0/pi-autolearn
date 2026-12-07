@@ -36,6 +36,10 @@ export interface FakeOptions {
 	retryAfterSec?: number;
 	/** Delay every answer (ms). */
 	delayMs?: number;
+	/** Extra delay (ms) of /health, of query requests and of document requests; they add to `delayMs`. */
+	healthDelayMs?: number;
+	queryDelayMs?: number;
+	docDelayMs?: number;
 }
 
 export function fakeServer(options: FakeOptions = {}) {
@@ -49,7 +53,9 @@ export function fakeServer(options: FakeOptions = {}) {
 			const url = new URL(req.url);
 			const body = req.method === "POST" ? await req.json() : undefined;
 			log.push({ path: url.pathname, body });
-			if (opt.delayMs) await new Promise((r) => setTimeout(r, opt.delayMs));
+			const extra = url.pathname === "/health" ? opt.healthDelayMs : body?.kind === "query" ? opt.queryDelayMs : body?.kind === "document" ? opt.docDelayMs : 0;
+			const wait = (opt.delayMs ?? 0) + (extra ?? 0);
+			if (wait) await new Promise((r) => setTimeout(r, wait));
 			if (url.pathname === "/health")
 				return Response.json({
 					name: opt.name, version: "0.1.0", model: opt.model, dtype: "float32", device: "cpu", dim: opt.dim, dims: [768, 512, 256, 128],

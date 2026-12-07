@@ -9,6 +9,7 @@ import {
 	embeddingSettings,
 	embeddingStatusLine,
 	loadEmbeddingConfig,
+	probeEmbedding,
 } from "./embedding.ts";
 import {
 	type Config,
@@ -38,6 +39,8 @@ export interface SetupEnv {
 	vaults(cfg: Config): Record<string, string>;
 	/** This project's topic as the session resolves it. */
 	projectTopic(): string;
+	/** The topic the project gets without a stored name (what `/autolearn topic default` returns to). */
+	defaultTopic(): string;
 	/** Called after a change was saved, so the session re-reads the config. */
 	changed(): void;
 	/** Open the scheduled tidy wizard. */
@@ -103,7 +106,7 @@ export async function autolearnSetup(ui: SetupUI, env: SetupEnv): Promise<void> 
 		label: string,
 		cur: string | undefined,
 		fallback: string,
-		check: (s: string) => { value: string } | { error: string },
+		check: (s: string) => { value: string } | { error: string } | { reset: true },
 		store: (raw: Raw, value: string | undefined) => void = (raw, v) => (v === undefined ? delete raw[key] : void (raw[key] = v)),
 	): Promise<Result> => {
 		const change = "바꾸기";
@@ -125,6 +128,11 @@ export async function autolearnSetup(ui: SetupUI, env: SetupEnv): Promise<void> 
 			if ("error" in r) {
 				warn = ` — ${r.error}`;
 				continue;
+			}
+			if ("reset" in r) {
+				save((raw) => store(raw, undefined));
+				note = `${label}: 기본값(${fallback})`;
+				return "back";
 			}
 			save((raw) => store(raw, r.value));
 			note = `${label}: ${r.value}`;
@@ -235,10 +243,47 @@ export async function autolearnSetup(ui: SetupUI, env: SetupEnv): Promise<void> 
 
 	// ---- rules
 	const ruleLine = (r: Rule) => `${r.prefix} → ${r.vault}${r.folder ? `/${r.folder}` : ""}${r.exclusive ? " · exclusive" : ""}`;
-	const saveRules = (rules: Rule[]) =>
+	/** What `parseConfig` keeps of a raw rule: an object with a non-empty prefix and vault. */
+	const text = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+	const isRule = (x: unknown): x is Raw => isObj(x) && !!text(x.prefix) && !!text(x.vault);
+	/**
+	 * Change `autolearn.json`'s rules inside the config lock, on the file as it is now: the rule is found
+	 * by its position among the rules `parseConfig` keeps and by the prefix it had when it was shown, and
+	 * is refused when another session moved or changed it meanwhile. Only the fields `apply` sets are
+	 * touched; keys the menu does not know and entries `parseConfig` drops stay in the file.
+	 */
+	const editRules = (change: (rules: unknown[]) => void) =>
 		save((raw) => {
-			raw.rules = rules.map((r) => ({ prefix: r.prefix, vault: r.vault, ...(r.folder ? { folder: r.folder } : {}), ...(r.exclusive ? { exclusive: true } : {}) }));
+			if (raw.rules !== undefined && !Array.isArray(raw.rules)) throw new Error("autolearn.json의 rules가 배열이 아닙니다");
+			const rules = Array.isArray(raw.rules) ? raw.rules : [];
+			change(rules);
+			raw.rules = rules;
 		});
+	const locateRule = (rules: unknown[], index: number, prefix: string): number => {
+		let seen = -1;
+		for (let at = 0; at < rules.length; at++) {
+			if (!isRule(rules[at])) continue;
+			if (++seen === index) {
+				if (text((rules[at] as Raw).prefix) === prefix) return at;
+				break;
+			}
+		}
+		throw new Error(`규칙 "${prefix}"이(가) 그 사이에 바뀌었거나 옮겨져 적용하지 않았습니다. 다시 열어 주세요`);
+	};
+	const addRule = (rule: Rule) =>
+		editRules((rules) => void rules.push({ prefix: rule.prefix, vault: rule.vault, ...(rule.folder ? { folder: rule.folder } : {}), ...(rule.exclusive ? { exclusive: true } : {}) }));
+	const changeRule = (index: number, was: Rule, apply: (entry: Raw) => void) =>
+		editRules((rules) => apply(rules[locateRule(rules, index, was.prefix)] as Raw));
+	const removeRule = (index: number, was: Rule) => editRules((rules) => void rules.splice(locateRule(rules, index, was.prefix), 1));
+	/** Run an edit; the result is the line to show: what was done, or why it was refused (the menu stays open). */
+	const attempt = (edit: () => void, done: string): string => {
+		try {
+			edit();
+			return ` — ${done}`;
+		} catch (e) {
+			return ` — ${e instanceof Error ? e.message : String(e)}`;
+		}
+	};
 	const prefixError = (p: string, rules: Rule[], except?: number): string | undefined => {
 		if (!p.startsWith("/") && p !== "~" && !p.startsWith("~/")) return "접두 경로는 /로 시작하는 절대 경로이거나 ~로 시작해야 합니다";
 		const norm = (s: string) => s.replace(/\/+$/, "") || "/";
@@ -310,8 +355,7 @@ export async function autolearnSetup(ui: SetupUI, env: SetupEnv): Promise<void> 
 				const exclusive = await askExclusive(false);
 				if (exclusive === undefined) return "cancel";
 				if (exclusive === GO_BACK) continue;
-				saveRules([...rules, { prefix, vault, ...(folder !== USE_DEFAULT ? { folder } : {}), exclusive }]);
-				local = " — 규칙을 추가했습니다";
+				local = attempt(() => addRule({ prefix, vault, ...(folder !== USE_DEFAULT ? { folder } : {}), exclusive }), "규칙을 추가했습니다");
 				continue;
 			}
 			const i = rules.map(ruleLine).indexOf(pick);
@@ -320,39 +364,36 @@ export async function autolearnSetup(ui: SetupUI, env: SetupEnv): Promise<void> 
 			const act = await ui.select(ruleLine(r), actions);
 			if (act === undefined) return "cancel";
 			if (act === BACK) continue;
-			const next = { ...r };
+			let apply: (entry: Raw) => void;
 			if (act === actions[0]) {
 				const v = await askPrefix(r.prefix, rules, i);
 				if (v === undefined) return "cancel";
 				if (v === GO_BACK) continue;
-				next.prefix = v;
+				apply = (e) => void (e.prefix = v);
 			} else if (act === actions[1]) {
 				const v = await askRuleVault(cfg, r.vault);
 				if (v === undefined) return "cancel";
 				if (v === GO_BACK) continue;
-				next.vault = v;
+				apply = (e) => void (e.vault = v);
 			} else if (act === actions[2]) {
 				const v = await askRuleFolder(r.folder);
 				if (v === undefined) return "cancel";
 				if (v === GO_BACK) continue;
-				if (v === USE_DEFAULT) delete next.folder;
-				else next.folder = v;
+				apply = (e) => (v === USE_DEFAULT ? void delete e.folder : void (e.folder = v));
 			} else if (act === actions[3]) {
 				const v = await askExclusive(!!r.exclusive);
 				if (v === undefined) return "cancel";
 				if (v === GO_BACK) continue;
-				next.exclusive = v;
+				apply = (e) => (v ? void (e.exclusive = true) : void delete e.exclusive);
 			} else {
 				const sure = await ui.select(`규칙 "${ruleLine(r)}"을(를) 지울까요?`, ["지우기", "취소"]);
 				if (sure === undefined) return "cancel";
 				if (sure === "지우기") {
-					saveRules(rules.filter((_, k) => k !== i));
-					local = " — 규칙을 지웠습니다";
+					local = attempt(() => removeRule(i, r), "규칙을 지웠습니다");
 				}
 				continue;
 			}
-			saveRules(rules.map((x, k) => (k === i ? next : x)));
-			local = " — 규칙을 바꿨습니다";
+			local = attempt(() => changeRule(i, r, apply), "규칙을 바꿨습니다");
 		}
 	};
 
@@ -449,9 +490,11 @@ export async function autolearnSetup(ui: SetupUI, env: SetupEnv): Promise<void> 
 						"projectTopics",
 						"이 프로젝트의 주제",
 						cfg.projectTopics[env.root],
-						env.projectTopic(),
+						env.defaultTopic(),
 						(s) => {
 							const name = s.toLowerCase();
+							// "default" resets, as in `/autolearn topic default`.
+							if (name === "default") return { reset: true };
 							return SEGMENT_RE.test(name) ? { value: name } : { error: `주제 이름은 [a-z0-9][a-z0-9-]{0,47} 형식이어야 합니다: ${s}` };
 						},
 						(raw, v) => {
@@ -463,7 +506,10 @@ export async function autolearnSetup(ui: SetupUI, env: SetupEnv): Promise<void> 
 					),
 			],
 			["예약 정리: 열기", async () => (await env.schedule(), "back")],
-			[`임베딩 검색: ${embed.invalid ? "설정 파일 오류" : `${embed.config.mode === "on" ? "켜짐" : "꺼짐"} · ${embeddingStatusLine()}`}`, () => (env.embedding ?? embeddingSettings)(ui)],
+			[`임베딩 검색: ${embed.invalid ? "설정 파일 오류" : `${embed.config.mode === "on" ? "켜짐" : "꺼짐"} · ${embeddingStatusLine()}`}`, async () => {
+				await probeEmbedding(); // the screen shows the live status
+				return (env.embedding ?? embeddingSettings)(ui);
+			}],
 		];
 		const pick = await ui.select(`autolearn 설정${note ? ` — ${note}` : ""}`, [...items.map(([l]) => l), CLOSE]);
 		note = "";
