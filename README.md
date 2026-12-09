@@ -10,7 +10,7 @@ pi-autolearn은 에이전트가 작업 중에 알게 된 교훈을 Obsidian vaul
 - 지운 교훈은 `<vault>/<folder>/archive/<topic>.md`에 남습니다. 보관함은 검색, 주제 목록과 목차에 나오지 않습니다.
 - 시스템 프롬프트에는 교훈 폴더 경로, 짧은 지침, 주제 목록만 넣습니다. 이 내용은 3,000자를 넘지 않습니다. 교훈 본문은 에이전트가 필요할 때 검색해서 읽습니다. 주제 목록은 현재 프로젝트의 주제, 모든 공통 주제, 다른 프로젝트의 주제 순서입니다. 공통 주제는 자리가 모자라면 설명을 줄여서라도 모두 보여 주므로, 교훈이 적은 공통 주제도 목록에서 빠지지 않습니다.
 - 교훈 기능이 켜진 프로젝트에서만 다음 도구가 활성화됩니다.
-  - `lesson_search { query, topic?, limit? }`: 교훈 폴더의 노트에서 검색어와 맞는 교훈을 찾습니다. 임베딩 서버를 켜 두었으면 뜻이 가까운 순서로(의미 검색), 아니면 검색어가 들어 있는 교훈을 모든 검색어가 든 것부터(단어 검색) 보여 줍니다. 결과의 첫 줄에 어느 방식으로 찾았는지, 단어 검색이면 그 이유가 나옵니다. 결과는 `limit`을 주지 않으면 5개, 주면 그 수(최대 20개)입니다. 검색어 없이 `topic`만 주면 그 주제의 제목 목록을 돌려줍니다. `topic`을 생략하거나 비우거나 `null`·`undefined`·`none`이라고 적으면 모든 주제에서 찾습니다. 그래서 `null`, `none`, `undefined`(대소문자 무시)는 예약어이며 그 이름으로 주제를 만들 수 없습니다(이미 있는 노트는 옮기거나 지울 수 있습니다). 서버 설치와 대체 규칙은 [의미 검색](#의미-검색-임베딩-서버)에 있습니다.
+  - `lesson_search { query, topic?, limit? }`: 교훈 폴더의 노트에서 검색어와 맞는 교훈을 찾습니다. 임베딩 제공 확장을 설치하고 서버가 응답하면 뜻이 가까운 순서로(의미 검색), 아니면 검색어가 들어 있는 교훈을 모든 검색어가 든 것부터(단어 검색) 보여 줍니다. 결과의 첫 줄에 어느 방식으로 찾았는지, 단어 검색이면 그 이유가 나옵니다. 결과는 `limit`을 주지 않으면 5개, 주면 그 수(최대 20개)입니다. 검색어 없이 `topic`만 주면 그 주제의 제목 목록을 돌려줍니다. `topic`을 생략하거나 비우거나 `null`·`undefined`·`none`이라고 적으면 모든 주제에서 찾습니다. 그래서 `null`, `none`, `undefined`(대소문자 무시)는 예약어이며 그 이름으로 주제를 만들 수 없습니다(이미 있는 노트는 옮기거나 지울 수 있습니다). 설치와 설정은 [의미 검색](#의미-검색-임베딩-서버)을 참고하세요.
   - `lesson_record { action: "add" | "replace" | "delete" | "move", topic, title, body?, description?, toTopic?, newTitle?, force? }`: 교훈을 추가하거나 고치거나 지우거나 다른 주제로 옮깁니다. 사용자 승인을 기다리지 않습니다. 교훈이 모두 빠진 주제 노트는 지웁니다.
     - `add`는 모든 주제에서 내용이 비슷한 교훈(드문 단어를 함께 쓰는 교훈, 제목까지 비슷하면 기준이 낮아집니다)을 찾으면 기록하지 않고 그 교훈들을 보여 줍니다. 에이전트는 그중 하나를 `replace`로 고치거나, 다른 교훈이라고 판단하면 `force: true`로 다시 추가합니다.
     - `replace`는 `newTitle`로 제목도 바꿀 수 있습니다. 메타 줄의 날짜는 새로 쓰지만, 처음 기록한 프로젝트와 호스트는 그대로 둡니다.
@@ -58,7 +58,7 @@ vault는 Obsidian 설정 파일(macOS: `~/Library/Application Support/obsidian/o
 ```
 
 - `status`: 프로젝트 루트, vault, 교훈 폴더, 주제 수, 교훈 수와 임베딩 서버 상태(`embedding:` 줄)를 보여 줍니다. 기능이 꺼져 있으면 꺼진 이유를 보여 줍니다.
-- `setup`: 모든 설정을 한 화면에서 고칩니다. 항목은 `enabled`, `autoContinue`, `autoTidy`, `minToolCalls`, `compactCapture`, `compactMinToolCalls`, `host`, `folder`, `vaults`(추가, 경로 바꾸기, 삭제), `rules`(추가, 접두 경로·vault·폴더·`exclusive` 고치기, 삭제), 이 프로젝트의 vault, `defaultVault`, 이 프로젝트의 주제, 예약 정리(`/autolearn schedule` 마법사 열기), 임베딩 검색입니다. 값은 설정 파일을 읽을 때와 같은 기준으로 검사하고, 맞지 않으면 이유를 보여 준 뒤 그 항목에 머무릅니다. 비워서 보내거나 `← 뒤로`를 고르면 바꾸지 않고 돌아오며, Esc는 설정 화면을 닫습니다. UI가 있는 세션에서만 쓸 수 있습니다.
+- `setup`: autolearn 설정을 한 화면에서 고칩니다. 항목은 `enabled`, `autoContinue`, `autoTidy`, `minToolCalls`, `compactCapture`, `compactMinToolCalls`, `host`, `folder`, `vaults`(추가, 경로 바꾸기, 삭제), `rules`(추가, 접두 경로·vault·폴더·`exclusive` 고치기, 삭제), 이 프로젝트의 vault, `defaultVault`, 이 프로젝트의 주제, 예약 정리(`/autolearn schedule` 마법사 열기)입니다. 임베딩 검색은 `/embedding setup`에서 설정합니다. 값은 설정 파일을 읽을 때와 같은 기준으로 검사하고, 맞지 않으면 이유를 보여 준 뒤 그 항목에 머무릅니다. 비워서 보내거나 `← 뒤로`를 고르면 바꾸지 않고 돌아오며, Esc는 설정 화면을 닫습니다. UI가 있는 세션에서만 쓸 수 있습니다.
 - `on`, `off`: 확장 전체를 켜거나 끕니다.
 - `auto on`, `auto off`, `min <n>`: 자동 캡처 턴과 그 기준이 되는 도구 호출 수를 바꿉니다.
 - `compact on`, `compact off`, `compact min <n>`: 압축 직전 캡처와 그 기준이 되는 도구 호출 수를 바꿉니다.
@@ -73,43 +73,9 @@ vault는 Obsidian 설정 파일(macOS: `~/Library/Application Support/obsidian/o
 
 ## 의미 검색 (임베딩 서버)
 
-`lesson_search`는 임베딩 서버가 있으면 단어가 아니라 뜻이 가까운 교훈을 먼저 보여 줍니다. 901개 교훈으로 재 보니(2026-12-07) 질문마다 맞는 교훈이 첫 번째로 나온 비율이 단어 검색은 55~72%, 의미 검색은 95~100%였습니다. 두 방식을 섞은 결과는 의미 검색만 쓴 결과보다 나빠서, 서버가 답하면 의미 검색의 순서가 단어 검색의 순서를 대신합니다. 서버는 선택 사항이며, 없거나 응답하지 않으면 단어 검색으로 답합니다.
+의미 검색을 사용하려면 [pi-embedding-gemma2](https://github.com/zerodice0/pi-embedding-gemma2) 확장을 먼저 설치해야 합니다. 서버 설치 방법은 제공 확장의 README를 참고하고, pi에서는 `/embedding setup`으로 서버 주소를 설정하고 연결을 확인하세요.
 
-### 서버 설치
-
-서버는 `server/`에 있는 작은 Python 프로그램(`eg_embed_server.py`, 표준 라이브러리 HTTP 서버)이고 모델은 `google/embeddinggemma-2`(768차원)입니다. 소켓 활성화로 첫 요청이 올 때 시작하고, 15분 동안 요청이 없으면 종료합니다. 모델을 읽는 동안에는 503을 돌려주고, 문서 벡터는 내용 해시로 sqlite에 캐시합니다.
-
-```sh
-server/install.sh --listen 127.0.0.1                    # 이 기기에서만 쓸 때
-server/install.sh --listen 127.0.0.1,192.0.2.7 --port 18765   # 같은 사설망의 다른 기기도 쓸 때(주소는 예시)
-```
-
-- 설치 스크립트는 `uv`로 가상환경(Linux는 CPU 전용 torch, macOS는 기본 torch)을 만들고 모델을 내려받은 다음, systemd 사용자 유닛(Linux)이나 LaunchAgent(macOS)를 씁니다. 아무것도 시작하지 않으며, 마지막에 시작 명령을 알려 줍니다. 서비스 파일 템플릿은 `server/systemd/`와 `server/launchd/`에 있습니다.
-- 서버에는 로그인이 없고 토큰도 없습니다. 서버가 열린 주소가 곧 접근 제어이므로, 이 기기에서만 쓰면 `127.0.0.1`에, 다른 기기도 쓰면 VPN 같은 사설망의 주소에 여세요. 그 주소에 닿는 사람은 누구나 서버를 쓸 수 있습니다. IPv6 주소(예: `::1`)도 쓸 수 있고 systemd 유닛에는 `[::1]:18765`로 적힙니다. `--dir`에는 영문·숫자·`. _ / -`만 쓸 수 있고, 장치는 서버가 알아서 고릅니다(CUDA, MPS, CPU 순).
-- 프로토콜: `GET /health`는 `{name: "eg-embed", model, dim, doc_format, query_prompt, ready, …}`를, `POST /embed`는 `{kind: "query", texts}` 또는 `{kind: "document", docs: [{title, text}]}`(한 번에 64개까지)를 받아 L2 정규화된 float32 벡터를 base64로 돌려줍니다.
-
-### 클라이언트 설정
-
-설정은 `~/.pi/agent/embedding.json`에 있고(`PI_CODING_AGENT_DIR`을 바꾸면 그 디렉터리), pi-team 등 같은 파일(`embedding.ts`)을 쓰는 확장이 함께 읽습니다. 파일이 없으면 `mode: "on"`, 주소 없음으로 봅니다.
-
-```json
-{ "mode": "on", "url": "http://server.example:18765", "timeoutMs": 2000, "snoozeUntil": 1796000000000 }
-```
-
-- `mode`: `"on"` 또는 `"off"`입니다. `url`이 비어 있으면 검색하지 않습니다.
-- `timeoutMs`: 서버 요청마다 기다리는 시간입니다. 기본값은 2000입니다.
-- `snoozeUntil`: 이 시각(밀리초 단위 Unix 시간)까지 처음 질문을 하지 않습니다.
-- 파일이 올바른 JSON이 아니거나 값이 맞지 않으면 꺼진 것으로 보고 이유를 `/autolearn status`에 보여 줍니다. 모르는 키는 다시 쓸 때 지우지 않습니다. 쓸 때는 잠금 파일, 임시 파일, rename 순서로 씁니다.
-- 처음 UI가 있는 세션을 열면 주소를 묻습니다(vault 질문이 끝난 뒤에, 프로세스마다 한 번만). 선택지는 서버 주소 입력, 사용 안 함, 이번 세션만 건너뛰기, 하루 동안 묻지 않기입니다. 주소를 입력하면 연결을 시험하고, 실패하면 그래도 저장할지 묻습니다. 서브에이전트에서는 묻지 않습니다.
-- `/autolearn setup`의 `임베딩 검색` 항목에서 켜기·끄기, 주소 바꾸기(시험 포함), 연결 시험을 할 수 있습니다.
-
-### 대체 규칙
-
-서버를 쓸 수 없으면 단어 검색으로 답하고, 결과의 첫 줄에 이유를 적습니다(`검색 방식: 단어 검색 (이유: …)`). 이 경우에도 오류를 도구 밖으로 던지지 않습니다.
-
-- 설정이 꺼져 있거나 주소가 없거나 파일이 올바르지 않을 때.
-- 서버가 `eg-embed`가 아니거나 768차원이 아니거나 `doc_format`·`query_prompt`가 없을 때. 연결할 수 없거나 시간이 지나도 답하지 않으면 5분 동안 서버를 부르지 않고, 503(모델을 읽는 중)이면 서버가 알려 준 `retry_after_sec`만큼 기다립니다.
-- 검색할 교훈의 벡터가 아직 없을 때(아래).
+`lesson_search`는 서버가 응답하면 뜻이 가까운 교훈을 먼저 보여 줍니다. 교훈 901개로 비교했을 때(2026-12-07), 맞는 교훈이 첫 번째로 나온 비율은 단어 검색에서 55~72%, 의미 검색에서 95~100%였습니다. 두 방식을 섞은 결과는 의미 검색만 했을 때보다 나빠, 서버가 응답하면 두 방식을 섞지 않습니다. 제공 확장이 없거나 서버를 쓸 수 없거나 교훈 벡터가 아직 없으면 단어 검색으로 돌아가며, 결과의 첫 줄에 이유를 적습니다(`검색 방식: 단어 검색 (이유: …)`).
 
 ### 벡터 캐시
 
@@ -119,7 +85,7 @@ server/install.sh --listen 127.0.0.1,192.0.2.7 --port 18765   # 같은 사설망
 
 ## 파일 안전성과 제약
 
-- 확장은 교훈 폴더의 `topics/`·`archive/` 아래 노트(그룹 디렉터리 한 단계 포함), `AUTOLEARN.md`, `.autolearn-tidy.json`만 읽고 씁니다. 예외로, 0.6.0까지의 확장이 만든 `INDEX.md`와 목차의 동기화 충돌 사본(`AUTOLEARN.sync-conflict-*.md`, `INDEX.sync-conflict-*.md`)은 생성 머리말로 시작할 때만 목차를 다시 만들 때 지웁니다. 노트의 충돌 사본은 읽기만 하고 고치지 않습니다. vault 밖에서는 `~/.pi/agent/autolearn.json`(과 그 잠금 파일), `autolearn-local.json`, `embedding.json`, 벡터 캐시(`cache/autolearn-embeddings/`)를 쓰고, 예약 정리의 담당 기기에서만 타이머 파일(systemd 사용자 유닛이나 LaunchAgent)과 `~/.pi/agent/autolearn/*.log`를 씁니다. 교훈 폴더 바로 아래에 있는 다른 파일(예: 사람이 관리하는 `lessons/index.md` 같은 목차 노트)은 읽지도 고치지도 않습니다.
+- 확장은 교훈 폴더의 `topics/`·`archive/` 아래 노트(그룹 디렉터리 한 단계 포함), `AUTOLEARN.md`, `.autolearn-tidy.json`만 읽고 씁니다. 예외로, 0.6.0까지의 확장이 만든 `INDEX.md`와 목차의 동기화 충돌 사본(`AUTOLEARN.sync-conflict-*.md`, `INDEX.sync-conflict-*.md`)은 생성 머리말로 시작할 때만 목차를 다시 만들 때 지웁니다. 노트의 충돌 사본은 읽기만 하고 고치지 않습니다. vault 밖에서는 `~/.pi/agent/autolearn.json`(과 그 잠금 파일), `autolearn-local.json`, 벡터 캐시(`cache/autolearn-embeddings/`)를 쓰고, 예약 정리의 담당 기기에서만 타이머 파일(systemd 사용자 유닛이나 LaunchAgent)과 `~/.pi/agent/autolearn/*.log`를 씁니다. 교훈 폴더 바로 아래에 있는 다른 파일(예: 사람이 관리하는 `lessons/index.md` 같은 목차 노트)은 읽지도 고치지도 않습니다.
 - 교훈 폴더가 vault 밖으로 해석되거나, `topics/`가 심볼릭 링크이거나, 노트 파일이 심볼릭 링크·hard link·일반 파일이 아닌 경우에는 기록을 거부하고 검색에서도 제외합니다.
 - 쓰기는 임시 파일에 쓴 뒤 rename하며, 같은 파일에 대한 쓰기는 한 프로세스 안에서만 직렬화합니다. 여러 pi 프로세스가 같은 주제를 동시에 고치면 한쪽 변경이 사라질 수 있습니다.
 - 확인과 쓰기 사이에 다른 프로세스가 디렉터리를 심볼릭 링크로 바꾸는 공격은 막지 않습니다. vault 디렉터리는 사용자가 신뢰하는 위치라고 가정합니다.
@@ -147,7 +113,7 @@ bun test            # tests/*.test.ts
 pi -ne -e ./index.ts   # 이 확장만 불러와서 실행
 ```
 
-순수 로직은 `lessons.ts`에 있고, pi와 연결하는 코드는 `index.ts`에 있습니다. `embedding.ts`는 임베딩 서버 클라이언트이며 pi-team과 같은 파일을 그대로 복사해 쓰므로, 고칠 때는 이 저장소에서 고친 뒤 복사합니다(node 내장 모듈과 `getAgentDir`만 불러옵니다). `semantic.ts`는 의미 검색과 벡터 캐시, `setup.ts`는 `/autolearn setup` 화면입니다. `scripts/`는 검색 품질 측정 도구입니다(위의 「검색 품질 측정」).
+순수 로직은 `lessons.ts`에 있고, pi와 연결하는 코드는 `index.ts`에 있습니다. `embedding-link.ts`는 pi 이벤트 버스로 [pi-embedding-gemma2](https://github.com/zerodice0/pi-embedding-gemma2)의 API를 찾습니다. `semantic.ts`는 의미 검색과 벡터 캐시, `setup.ts`는 `/autolearn setup` 화면입니다. `scripts/`는 검색 품질 측정 도구입니다(위의 「검색 품질 측정」).
 
 ## 검색 품질 측정 (`scripts/search-probe.ts`)
 
@@ -161,11 +127,12 @@ bun scripts/search-probe.ts replay --sample 100 --judge-model <provider/model>  
 
 - `collect`: `~/.pi/agent/sessions`와 `--hosts`로 준 기기(ssh, BatchMode)의 세션 로그를 읽습니다. 기기에서는 `lesson_search` 호출이 든 파일만 gzip tar로 받아 오고, 받은 파일은 데이터 폴더 안의 `tmp-sessions/`에 풀고 읽은 뒤(실패하거나 SIGINT·SIGTERM으로 멈춰도, 다음 실행을 시작할 때도) 지웁니다. `--since`는 `2026-11-01T00:00:00Z`처럼 Z나 `+09:00` 오프셋이 붙은 시각만 받습니다. `--dir [이름=]<경로>`로 이미 내려받은 세션 폴더도 읽을 수 있습니다. 호출마다 기기, 세션 파일, cwd, 시각, 검색어, topic, limit, 검색 방식(의미 검색, 이유가 있는 단어 검색, 0.14.0 이전), 지연 시간, 결과 제목과 본문, 다음 사용자 메시지 전까지의 어시스턴트 글과 도구 호출을 `events.jsonl`에 남깁니다. 닿지 않는 기기는 건너뛰고 `hosts.json`에 이유를 적습니다.
 - `report`: (a) 기기별·전체 검색 방식 비율, 단어 검색으로 물러난 이유, 의미 검색과 단어 검색의 지연 p50·p95, (b) 재질의율, (c) 사용률을 0.14.0 이전과 이후로 나눠 보여 줍니다. (b)와 (c)는 약한 신호입니다. 재질의가 첫 결과가 쓸모없었다는 뜻일 수도 있고 다른 주제를 찾는 것일 수도 있으며, 사용률은 제목이나 본문의 코드 조각이 이후 글에 나온 정도만 봅니다. 0.14.0 이전/이후는 기기마다 이름표가 붙은 첫 답의 시각으로 나누고, 오류와 vault가 없을 때의 답은 따로 셉니다. 출력에는 양쪽의 호출 수와, 호출마다 다른 호출의 결과를 짝지어 잰 우연 기준선이 함께 나옵니다. 95% 신뢰구간은 호출이 세션별로 몰려 있어 실제보다 좁습니다.
-- `replay`: 0.14.0 이전 검색어에서 고정 시드로 `--sample`개(기본 100)를 뽑아, 이 기기에서 vault를 찾을 수 있는 것만 현재 vault에서 두 방식으로 다시 검색합니다. 판정 모델(`--judge-model <provider/model>`, 필수이며 기본값이 없습니다)이 `pi --no-session -p`로 검색어당 한 번, 어느 방식인지 모르는 채 두 목록의 제목과 짧은 본문을 보고 더 나은 쪽, 비김, 둘 다 빗나감을 고릅니다. 목록 순서는 무작위이고, 호출이 실패하면 한 번 다시 시도합니다. 결과는 승·무·둘 다 빗나감의 수와 95% 신뢰구간으로 출력하고, 판정 전체를 `judgements.jsonl`에 저장합니다. 벡터 캐시와 임베딩 상태는 데이터 폴더 안의 따로 둔 agent 폴더에 쓰며, 실제 `autolearn.json`과 `embedding.json`은 읽기만 합니다.
+- `replay`: 0.14.0 이전 검색어에서 고정 시드로 `--sample`개(기본 100)를 뽑아, 이 기기에서 vault를 찾을 수 있는 것만 현재 vault에서 두 방식으로 다시 검색합니다. 판정 모델(`--judge-model <provider/model>`, 필수이며 기본값이 없습니다)이 `pi --no-session -p`로 검색어당 한 번, 어느 방식인지 모르는 채 두 목록의 제목과 짧은 본문을 보고 더 나은 쪽, 비김, 둘 다 빗나감을 고릅니다. 목록 순서는 무작위이고, 호출이 실패하면 한 번 다시 시도합니다. 결과는 승·무·둘 다 빗나감의 수와 95% 신뢰구간으로 출력하고, 판정 전체를 `judgements.jsonl`에 저장합니다. 벡터 캐시와 임베딩 상태는 데이터 폴더 안의 따로 둔 agent 폴더에 쓰며, 실제 `autolearn.json`과 `embedding.json`은 읽기만 합니다. `PI_EMBEDDING_GEMMA2_DIR`에 제공 확장의 체크아웃을 지정할 수 있습니다. 환경 변수가 없으면 저장소의 형제 디렉터리 `../pi-embedding-gemma2`를 찾습니다. 제공 확장이 없으면 단어 검색만 실행하고 두 방식을 비교하지 않았다고 알립니다.
 - 호스트 이름, 모델, 경로는 모두 인자로 받습니다. 데이터에는 실제 검색어가 들어 있으므로 `--out`(기본 `~/.cache/search-probe-data`)이 저장소 안이면 거부합니다. `events.jsonl`에는 도구 인자(명령, 파일 내용, 경로)가 남을 수 있습니다. 흔한 토큰 모양은 `[REDACTED]`로 바꾸지만 보장하지는 않으므로 데이터 폴더를 비공개로 두세요. 자세한 내용은 [명세의 15절](docs/LESSONS.md#15-검색-품질-측정-도구)에 있습니다.
 
-## 미배포: `lesson_search` 기본 결과 수 5개
+## 0.15.0에서 바뀐 점
 
+- 의미 검색에 [pi-embedding-gemma2](https://github.com/zerodice0/pi-embedding-gemma2)가 필요합니다. 확장이 없으면 단어 검색으로 답합니다. 이전에 만든 교훈 벡터 캐시는 그대로 사용합니다.
 - `limit`을 주지 않았을 때의 결과 수를 8개에서 5개로 줄였습니다(단어 검색과 의미 검색 모두). `limit`을 주면 전과 같이 그 수를 따르며 최대 20개입니다. 환경 변수 `PI_CTX_LESSON_LIMIT=0`이면 전의 기본값 8개로 돌아갑니다(1~20의 정수를 주면 그 수가 기본값이 되고, 음수·소수·20 초과처럼 그 밖의 값은 오타로 보고 5개를 씁니다).
 - 호출마다 `pi.appendEntry("ctx-probe", ...)`로 `lesson-search` 기록을 세션에 남깁니다(모델 컨텍스트에는 들어가지 않습니다). 필드는 `v`, `item`, `toolCallId`, `requestedLimit`(주지 않았으면 null), `returned`, `returnedChars`, `oldDefaultChars`(`limit`을 주지 않았을 때만, 전의 기본값 8개였다면 돌려줬을 출력의 글자 수)입니다.
 
