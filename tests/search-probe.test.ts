@@ -604,15 +604,20 @@ test("replay loads a checkout's API with the isolated agent dir, or reports word
 		const run = () => spawnSync("bun", [script, "replay", "--out", out, "--agent-dir", agent, "--judge-model", "fixture/mock"], {
 			encoding: "utf8", env: { ...process.env, HOME: root, PI_EMBEDDING_GEMMA2_DIR: provider },
 		});
-		const missing = run();
-		expect(missing.stderr).toBe("");
-		expect(missing.status).toBe(0);
-		expect(missing.stdout).toContain("pi-embedding-gemma2 not found; replay will use word search only");
-		expect(missing.stdout).toContain("sampled 1; semantic answered for 0");
-		expect(missing.stdout).toContain("임베딩 확장");
+		const apiFile = path.join(provider, "api.ts");
+		const expectWordSearchOnly = (result: ReturnType<typeof run>, reason: string) => {
+			expect(result.stderr).toBe("");
+			expect(result.status).toBe(0);
+			expect(result.stdout).toContain(`pi-embedding-gemma2 ${reason} (checked ${apiFile}); replay will use word search only`);
+			expect(result.stdout).toContain("sampled 1; semantic answered for 0");
+			expect(result.stdout).toContain("임베딩 확장");
+		};
+		expectWordSearchOnly(run(), "not found");
+		fs.writeFileSync(apiFile, 'throw new Error("fixture import failed");');
+		expectWordSearchOnly(run(), "could not load: fixture import failed");
 
 		fs.writeFileSync(path.join(agent, "embedding.json"), line({ mode: "on" }));
-		fs.writeFileSync(path.join(provider, "api.ts"), `
+		fs.writeFileSync(apiFile, `
 			import { writeFileSync } from "node:fs";
 			export function createEmbeddingApi({ agentDir }) {
 				writeFileSync(agentDir + "/fixture.txt", agentDir);

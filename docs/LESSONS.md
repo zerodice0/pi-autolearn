@@ -176,7 +176,7 @@ vault는 다음 위치에서 찾는다. vault 이름은 경로의 마지막 디�
     - 항목: `enabled`, `autoContinue`, `autoTidy`, `minToolCalls`, `compactCapture`, `compactMinToolCalls`, `host`, `folder`, `vaults`(추가·경로 바꾸기·삭제), `rules`(추가, 접두 경로·vault·folder·`exclusive` 고치기, 삭제), 이 프로젝트의 vault(`projects`), `defaultVault`, 이 프로젝트의 주제(`projectTopics`), 예약 정리(`schedule` 마법사를 연다). 임베딩 검색은 메뉴 항목이 아니라 `/embedding setup` 안내 줄로 표시한다.
     - 값은 설정을 읽을 때와 기존 명령과 같은 기준으로 검사한다. 정수는 0 이상의 안전한 정수, `host`는 `[A-Za-z0-9][A-Za-z0-9._-]{0,62}`, `folder`와 규칙의 folder는 폴더 이름 하나(점으로 시작하지 않는다), 주제는 소문자로 바꾼 뒤 `[a-z0-9][a-z0-9-]{0,47}`, 경로는 절대 경로나 `~`로 시작하는 존재하는 디렉터리, 규칙의 접두 경로는 절대 경로이며 겹치지 않는다. 맞지 않으면 이유를 보여 주고 그 항목에 머문다.
     - 규칙이 정한 프로젝트에서는 이 프로젝트의 vault를 바꿀 수 없고, `exclusive` vault는 기본 vault와 프로젝트 선택지에 넣지 않는다. 쓰는 곳이 남은 vault를 지우려면 그 위치를 보여 주고 확인을 받는다.
-  - `status`는 `embedding:` 줄도 보여 준다(연결됨·꺼짐·주소 없음·연결할 수 없음 등).
+  - `status`는 `embedding:` 줄도 보여 준다(연결됨·꺼짐·주소 없음·연결할 수 없음 등). 제공 확장이 없으면 `embedding: 임베딩 확장(pi-embedding-gemma2)을 찾지 못함`을 표시한다.
   - `compact on|off`, `compact min <n>`: `compactCapture`와 `compactMinToolCalls`를 바꾼다.
   - `capture`: 압축 전 캡처 턴(12절)을 지금 실행한다. pi의 `/compact`는 12절의 신호를 보내지 않으므로, 직접 압축하기 전에 쓴다.
   - `vault <name>|none|ask`: 현재 프로젝트의 선택을 바꾼다. `ask`는 저장된 선택을 지우고 이 프로젝트만을 위한 vault를 묻는다. 규칙이 정한 프로젝트에서는 바꿀 수 없다.

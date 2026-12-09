@@ -304,6 +304,8 @@ test("cache: a build lock whose pid cannot be read yet is left alone for a short
 	expect(s.docTitles).toHaveLength(INLINE_MAX + 3);
 });
 
+const MARGIN_MS = 500;
+
 test("budget: a busy cache lock is not waited for once the budget is spent, and never past it; the vectors are saved later", async () => {
 	seed();
 	const s = fakeEmbedding();
@@ -496,12 +498,7 @@ test("wiring: a subagent child process never gets documents embedded for it", as
 	delete process.env.PI_SUBAGENT_CHILD;
 });
 
-
 // ---------------------------------------------------------------- time budget and errors
-
-const MARGIN_MS = 500;
-
-
 
 test("budget: a failed inline embedding uses the remaining budget and hands off to a background batch", async () => {
 	seed();

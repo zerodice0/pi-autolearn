@@ -393,9 +393,17 @@ const sameTitles = (x: LessonRef[], y: LessonRef[]) => x.length === y.length && 
 
 async function loadReplayEmbedding(agentDir: string): Promise<EmbeddingApi | undefined> {
 	const apiFile = path.resolve(process.env.PI_EMBEDDING_GEMMA2_DIR || path.join(repoRoot, "../pi-embedding-gemma2"), "api.ts");
-	if (!fs.existsSync(apiFile)) return undefined;
-	const { createEmbeddingApi } = await import(pathToFileURL(apiFile).href);
-	return createEmbeddingApi({ agentDir });
+	let reason = "not found";
+	if (fs.existsSync(apiFile)) {
+		try {
+			const { createEmbeddingApi } = await import(pathToFileURL(apiFile).href);
+			return createEmbeddingApi({ agentDir });
+		} catch (error) {
+			reason = `could not load: ${error instanceof Error ? error.message : String(error)}`;
+		}
+	}
+	console.log(`pi-embedding-gemma2 ${reason} (checked ${apiFile}); replay will use word search only (no semantic comparisons).`);
+	return undefined;
 }
 
 async function replay(a: Args): Promise<void> {
@@ -418,7 +426,6 @@ async function replay(a: Args): Promise<void> {
 	fs.mkdirSync(isolated, { recursive: true, mode: 0o700 });
 	const embedding = await loadReplayEmbedding(isolated);
 	if (embedding) fs.copyFileSync(embeddingFile, path.join(isolated, "embedding.json"));
-	else console.log("pi-embedding-gemma2 not found; replay will use word search only (no semantic comparisons).");
 	process.env.PI_CODING_AGENT_DIR = isolated;
 	delete process.env.PI_SUBAGENT_CHILD;
 	const lessons = await import("../lessons.ts");
