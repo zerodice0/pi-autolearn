@@ -13,7 +13,8 @@ import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import type { EmbeddingApi } from "../embedding-link.ts";
 import {
 	type Judgement,
 	type LessonRef,
@@ -95,6 +96,7 @@ replay
   --concurrency <n>    judge calls at a time (default 2)
   --config <file>      autolearn.json used to find each query's vault (default <agent-dir>/autolearn.json)
   --embedding-config <file>  embedding.json copied into the isolated agent dir (default <agent-dir>/embedding.json)
+  PI_EMBEDDING_GEMMA2_DIR   provider checkout (default ../pi-embedding-gemma2 from the repo root)
   --agent-dir <dir>    the real agent dir the two files above are read from
   --judge-agent-dir <dir>  agent dir of the pi judge process, for its login (default: --agent-dir)
 `;
@@ -389,6 +391,13 @@ async function pool<T, R>(items: T[], size: number, fn: (x: T, i: number) => Pro
 
 const sameTitles = (x: LessonRef[], y: LessonRef[]) => x.length === y.length && x.every((l, i) => l.topic === y[i].topic && l.title === y[i].title);
 
+async function loadReplayEmbedding(agentDir: string): Promise<EmbeddingApi | undefined> {
+	const apiFile = path.resolve(process.env.PI_EMBEDDING_GEMMA2_DIR || path.join(repoRoot, "../pi-embedding-gemma2"), "api.ts");
+	if (!fs.existsSync(apiFile)) return undefined;
+	const { createEmbeddingApi } = await import(pathToFileURL(apiFile).href);
+	return createEmbeddingApi({ agentDir });
+}
+
 async function replay(a: Args): Promise<void> {
 	const model = opt(a, "judge-model");
 	if (!model) throw new Error("replay needs --judge-model <provider/model> (there is no default: the judge costs tokens, so name it)");
@@ -407,7 +416,9 @@ async function replay(a: Args): Promise<void> {
 	// the real config files are only read.
 	const isolated = path.join(out, "replay-agent");
 	fs.mkdirSync(isolated, { recursive: true, mode: 0o700 });
-	fs.copyFileSync(embeddingFile, path.join(isolated, "embedding.json"));
+	const embedding = await loadReplayEmbedding(isolated);
+	if (embedding) fs.copyFileSync(embeddingFile, path.join(isolated, "embedding.json"));
+	else console.log("pi-embedding-gemma2 not found; replay will use word search only (no semantic comparisons).");
 	process.env.PI_CODING_AGENT_DIR = isolated;
 	delete process.env.PI_SUBAGENT_CHILD;
 	const lessons = await import("../lessons.ts");
@@ -448,10 +459,10 @@ async function replay(a: Args): Promise<void> {
 
 	// Build each vault's vector cache first so the semantic path answers by meaning.
 	const dirs = [...new Set(picked.map((e) => (vaultOf(e) as { dir: string }).dir))];
-	for (const dir of dirs) {
+	for (const dir of embedding ? dirs : []) {
 		const deadline = Date.now() + 15 * 60_000;
 		for (;;) {
-			const r = await semantic.searchLessonsSemantic(dir, { query: "warm up the vector cache" });
+			const r = await semantic.searchLessonsSemantic(dir, { query: "warm up the vector cache" }, { embedding });
 			if (r.startsWith("검색 방식: 의미 검색")) break;
 			const why = r.split("\n", 1)[0];
 			if (Date.now() > deadline || !/벡터|시간|바뀜|읽는 중/.test(why)) throw new Error(`the semantic search is not available for a vault: ${why}`);
@@ -472,7 +483,7 @@ async function replay(a: Args): Promise<void> {
 	for (const e of picked) {
 		const dir = (vaultOf(e) as { dir: string }).dir;
 		const q = { query: e.query, topic: e.topic, limit: e.limit };
-		const sem = await semantic.searchLessonsSemantic(dir, q);
+		const sem = await semantic.searchLessonsSemantic(dir, q, { embedding });
 		const swap = flip() < 0.5;
 		if (!sem.startsWith("검색 방식: 의미 검색")) {
 			const why = sem.split("\n", 1)[0].replace(/\d+/g, "N");

@@ -28,7 +28,7 @@ import {
 	usage,
 	wilson,
 } from "../scripts/search-probe-core.ts";
-import { searchTopic } from "../lessons.ts";
+import { searchTopic, serializeNote } from "../lessons.ts";
 import { MENTIONS_SEARCH, parseArgs, parseSince, remoteScript } from "../scripts/search-probe.ts";
 
 const script = path.resolve(import.meta.dir, "..", "scripts", "search-probe.ts");
@@ -579,6 +579,58 @@ test("replay needs --judge-model and has no default model", () => {
 		expect(help).toContain("REQUIRED");
 		expect(help).not.toContain("claude-sonnet");
 		expect(fs.readFileSync(script, "utf8")).not.toContain("claude-sonnet");
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("replay loads a checkout's API with the isolated agent dir, or reports word-search-only replay", () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "probe-provider-"));
+	try {
+		const agent = path.join(root, "agent");
+		const vault = path.join(root, "vault");
+		const topics = path.join(vault, "agent-lessons", "topics");
+		const out = path.join(root, "out");
+		const provider = path.join(root, "provider");
+		for (const dir of [agent, topics, out, provider]) fs.mkdirSync(dir, { recursive: true });
+		fs.writeFileSync(path.join(agent, "autolearn.json"), line({ vaults: { vault }, defaultVault: "vault" }));
+		fs.writeFileSync(path.join(topics, "tools.md"), serializeNote({
+			topic: "tools", description: "Tools", frontExtra: [], intro: "",
+			lessons: [{ title: "car", meta: "2026-12-01 · sample · device", body: "check the car" }],
+		}));
+		const log = session(header(vault), assistant(1, [call("one", { query: "car" })]), result(2, "one", OLD(L1)));
+		const events = extractEvents(log, { host: "fixture", session: "fixture" });
+		fs.writeFileSync(path.join(out, "events.jsonl"), events.map(line).join("\n"));
+		const run = () => spawnSync("bun", [script, "replay", "--out", out, "--agent-dir", agent, "--judge-model", "fixture/mock"], {
+			encoding: "utf8", env: { ...process.env, HOME: root, PI_EMBEDDING_GEMMA2_DIR: provider },
+		});
+		const missing = run();
+		expect(missing.stderr).toBe("");
+		expect(missing.status).toBe(0);
+		expect(missing.stdout).toContain("pi-embedding-gemma2 not found; replay will use word search only");
+		expect(missing.stdout).toContain("sampled 1; semantic answered for 0");
+		expect(missing.stdout).toContain("임베딩 확장");
+
+		fs.writeFileSync(path.join(agent, "embedding.json"), line({ mode: "on" }));
+		fs.writeFileSync(path.join(provider, "api.ts"), `
+			import { writeFileSync } from "node:fs";
+			export function createEmbeddingApi({ agentDir }) {
+				writeFileSync(agentDir + "/fixture.txt", agentDir);
+				const vector = Float32Array.of(1);
+				const info = { model: "fixture/mock", dim: 1, docFormat: "sample", queryPrompt: "sample" };
+				const result = { info, vectors: [vector], ms: 1 };
+				return { settings: () => ({ timeoutMs: 1000 }), embedQueries: async () => result,
+					embedDocuments: async () => result, topK: () => [{ index: 0, score: 1 }] };
+			}
+		`);
+		const available = run();
+		expect(available.stderr).toBe("");
+		expect(available.status).toBe(0);
+		expect(available.stdout).toContain("sampled 1; semantic answered for 1");
+		expect(available.stdout).toContain("identical"); // same title, so no judge subprocess
+		const isolated = path.join(out, "replay-agent");
+		expect(fs.readFileSync(path.join(isolated, "fixture.txt"), "utf8")).toBe(isolated);
+		expect(fs.existsSync(path.join(agent, "fixture.txt"))).toBe(false);
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true });
 	}
