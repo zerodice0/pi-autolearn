@@ -97,7 +97,7 @@ import {
 	withRun,
 } from "./schedule.ts";
 import { scheduleWizard } from "./wizard.ts";
-import { ensureEmbeddingChoice, embeddingStatus, embeddingStatusLine, probeEmbedding, registerEmbeddingPrompter } from "./embedding.ts";
+import { connectEmbedding, EMBEDDING_MISSING } from "./embedding-link.ts";
 import { searchLessonsSemanticDetail } from "./semantic.ts";
 import { autolearnSetup } from "./setup.ts";
 
@@ -173,12 +173,7 @@ title <=80 chars; body <=1000 chars, Korean, 3-8 lines, self-contained (what, wh
 
 type State = Exclude<Resolution, { kind: "ask" }>;
 
-/** autolearn asks about the embedding server after its own dialogs, so it outranks other extensions that carry embedding.ts. */
-const EMBEDDING_PROMPTER = "pi-autolearn";
-const EMBEDDING_PROMPTER_PRIORITY = 100;
-
 export default function autolearn(pi: ExtensionAPI) {
-	registerEmbeddingPrompter(EMBEDDING_PROMPTER, EMBEDDING_PROMPTER_PRIORITY);
 	// One line above the editor when the checkout moved past the code this process loaded.
 	watchUpdates(pi, "pi-autolearn");
 	const configPath = () => path.join(getAgentDir(), "autolearn.json");
@@ -680,21 +675,14 @@ export default function autolearn(pi: ExtensionAPI) {
 		indexedSignature = undefined;
 		// Do not block startup on the prompt; tools stay inactive until a vault is chosen.
 		const needVault = refresh() && ctx.hasUI;
-		const gen = generation;
 		void syncFolder(true);
 		if (ctx.hasUI && !child) {
 			try {
 				scheduleNotices();
 			} catch {}
 		}
-		// One dialog at a time: the vault question, then the timer question, then the embedding server question.
-		void (async () => {
-			if (needVault) await ask(ctx);
-			else if (ctx.hasUI && !child) await reconcileTimers(ctx).catch(() => {});
-			// `ask` returns at once when another vault dialog is open; wait for it before the next dialog.
-			while (asking && gen === generation) await new Promise((r) => setTimeout(r, 200));
-			if (gen === generation && ctx.hasUI && !child) await ensureEmbeddingChoice(ctx, EMBEDDING_PROMPTER);
-		})().catch(() => {});
+		if (needVault) void ask(ctx).catch(() => {});
+		else if (ctx.hasUI && !child) void reconcileTimers(ctx).catch(() => {});
 	});
 
 	/**
@@ -743,7 +731,7 @@ export default function autolearn(pi: ExtensionAPI) {
 		async execute(id, p) {
 			const t = target();
 			const r = t.read
-				? await searchLessonsSemanticDetail(t.read, p, { child })
+				? await searchLessonsSemanticDetail(t.read, p, { child, embedding: () => connectEmbedding(pi) })
 				: (() => {
 						const none = "아직 기록된 교훈이 없습니다.";
 						return { text: none, returned: 0, legacyText: requestedSearchLimit(p.limit) === null ? none : null };
@@ -970,7 +958,7 @@ export default function autolearn(pi: ExtensionAPI) {
 		lines.push(
 			`compactCapture: ${cfg.compactCapture} · compactMinToolCalls: ${cfg.compactMinToolCalls} · tool calls since last capture: ${sinceCapture}`,
 		);
-		lines.push(`embedding: ${embeddingStatusLine(embeddingStatus())}`);
+		lines.push(`embedding: ${connectEmbedding(pi)?.statusLine() ?? EMBEDDING_MISSING}`);
 		const read = s && checkDirs(s.vaultPath, s.dir)?.dir;
 		const tidy = read ? readTidyState(read) : undefined;
 		if (read) lines.push(`last tidy: ${tidy ? `${tidy.last} (${tidy.host})` : "never"}`);
@@ -1360,7 +1348,7 @@ export default function autolearn(pi: ExtensionAPI) {
 					ctx.ui.notify(USAGE, "warning");
 					return;
 				}
-				if (probe) await probeEmbedding();
+				if (probe) await connectEmbedding(pi)?.probe();
 				ctx.ui.notify(status(), "info");
 			} catch (e) {
 				ctx.ui.notify(`autolearn: ${e instanceof Error ? e.message : String(e)}`, "error");

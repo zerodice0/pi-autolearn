@@ -7,18 +7,8 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import {
-	type EmbeddingInfo,
-	embedDocuments,
-	embedQueries,
-	embeddingStatus,
-	embeddingStatusLine,
-	loadEmbeddingConfig,
-	type LockFile,
-	tryLockFile,
-	topK,
-	withFileLockSync,
-} from "./embedding.ts";
+import { EMBEDDING_MISSING, type EmbeddingApi, type EmbeddingInfo } from "./embedding-link.ts";
+import { type LockFile, tryLockFile, withFileLockSync } from "./lockfile.ts";
 import {
 	type Lesson, type Note, type SearchAnswer, SEARCH_LEGACY_LIMIT, SEARCH_MAX_BYTES, readNotes, requestedSearchLimit, searchLessonsDetail, searchLimit, searchTopic, show, truncateBytes, wholeBlocks,
 } from "./lessons.ts";
@@ -185,7 +175,7 @@ export const pendingBuild = (dir: string) => building.get(dir);
  * batches and saved after each one. Returns false when this process already builds it or another
  * session on this host holds the build lock. Never throws.
  */
-function startBuild(dir: string, first: EmbeddingInfo): boolean {
+function startBuild(dir: string, first: EmbeddingInfo, getEmbedding: () => EmbeddingApi | undefined): boolean {
 	if (building.has(dir)) return false;
 	const lock = tryBuildLock(dir);
 	if (!lock) return false;
@@ -201,9 +191,10 @@ function startBuild(dir: string, first: EmbeddingInfo): boolean {
 				return;
 			}
 			const batch = todo.slice(0, BUILD_BATCH);
-			const r = await embedDocuments(batch.map((d) => ({ title: d.title, text: d.text })), { timeoutMs: BUILD_TIMEOUT_MS, batch: BUILD_BATCH });
+			// The event bus of an unloaded extension no longer answers after /reload.
+			const r = await getEmbedding()?.embedDocuments(batch.map((d) => ({ title: d.title, text: d.text })), { timeoutMs: BUILD_TIMEOUT_MS, batch: BUILD_BATCH });
 			if (!r) return;
-			if (r.info.model !== info.model || r.info.docFormat !== info.docFormat) {
+			if (r.info.model !== info.model || r.info.dim !== info.dim || r.info.docFormat !== info.docFormat) {
 				info = r.info;
 				continue;
 			}
@@ -222,6 +213,12 @@ function startBuild(dir: string, first: EmbeddingInfo): boolean {
 
 // ---------------------------------------------------------------- search
 
+interface SemanticOptions {
+	child?: boolean;
+	/** In pi, pass a lookup so the background build can reconnect for each batch. */
+	embedding?: EmbeddingApi | (() => EmbeddingApi | undefined);
+}
+
 const lexicalHead = (reason: string) => `검색 방식: 단어 검색 (이유: ${reason})`;
 
 /**
@@ -238,7 +235,7 @@ const lexicalHead = (reason: string) => `검색 방식: 단어 검색 (이유: $
 export async function searchLessonsSemantic(
 	dir: string,
 	q: { query: string; topic?: unknown; limit?: unknown },
-	opts: { child?: boolean } = {},
+	opts: SemanticOptions = {},
 ): Promise<string> {
 	return (await searchLessonsSemanticDetail(dir, q, opts)).text;
 }
@@ -247,7 +244,7 @@ export async function searchLessonsSemantic(
 export async function searchLessonsSemanticDetail(
 	dir: string,
 	q: { query: string; topic?: unknown; limit?: unknown },
-	opts: { child?: boolean } = {},
+	opts: SemanticOptions = {},
 ): Promise<SearchAnswer> {
 	if (!q.query.trim()) return searchLessonsDetail(dir, q);
 	const lexical = (reason: string): SearchAnswer => {
@@ -265,16 +262,24 @@ export async function searchLessonsSemanticDetail(
 async function semanticAnswer(
 	dir: string,
 	q: { query: string; topic?: unknown; limit?: unknown },
-	opts: { child?: boolean },
+	opts: SemanticOptions,
 	lexical: (reason: string) => SearchAnswer,
 ): Promise<SearchAnswer> {
 	const t0 = Date.now();
-	const { config, invalid } = loadEmbeddingConfig();
-	if (invalid) return lexical(`임베딩 설정 파일을 쓸 수 없음: ${invalid}`);
-	if (config.mode !== "on") return lexical("임베딩 검색이 꺼져 있음");
-	if (!config.url) return lexical("임베딩 서버 주소가 설정되지 않음");
-	const query = await embedQueries([q.query], { deadlineMs: config.timeoutMs });
-	if (!query) return lexical(`임베딩 서버를 쓸 수 없음: ${embeddingStatusLine(embeddingStatus())}`);
+	const source = opts.embedding;
+	const getEmbedding = typeof source === "function" ? source : () => source;
+	const api = getEmbedding();
+	if (!api) return lexical(EMBEDDING_MISSING);
+	const { timeoutMs } = api.settings();
+	// The provider may offer setup on the first search, even if no server address is set yet.
+	const query = await api.embedQueries([q.query], { deadlineMs: timeoutMs });
+	if (!query) {
+		const { mode, url, invalid } = api.settings();
+		if (invalid) return lexical(`임베딩 설정 파일을 쓸 수 없음: ${invalid}`);
+		if (mode !== "on") return lexical("임베딩 검색이 꺼져 있음");
+		if (!url) return lexical("임베딩 서버 주소가 설정되지 않음");
+		return lexical(`임베딩 서버를 쓸 수 없음: ${api.statusLine()}`);
+	}
 
 	const topic = searchTopic(q.topic);
 	const docs = lessonDocs(readNotes(dir), query.info);
@@ -285,28 +290,28 @@ async function semanticAnswer(
 	if (missing.length) {
 		if (opts.child) return lexical(`교훈 ${missing.length}개의 벡터가 캐시에 없음 (하위 에이전트는 벡터를 만들지 않음)`);
 		const background = (why: string) => {
-			const started = startBuild(dir, query.info);
+			const started = startBuild(dir, query.info, getEmbedding);
 			const progress = started || pendingBuild(dir) ? "백그라운드에서 만드는 중" : "다른 세션이 만드는 중";
 			return lexical(`교훈 ${missing.length}개의 벡터가 아직 없음 (${why ? `${why}, ` : ""}${progress})`);
 		};
 		if (missing.length > INLINE_MAX) return background("");
 		// This process already builds the vault: the build embeds the lessons, not this search.
 		if (pendingBuild(dir)) return background("");
-		const left = config.timeoutMs - (Date.now() - t0);
+		const left = timeoutMs - (Date.now() - t0);
 		if (left < INLINE_MIN_LEFT_MS) return background("이 검색의 시간 예산을 다 씀");
-		const r = await embedDocuments(missing.map((d) => ({ title: d.title, text: d.text })), { deadlineMs: left });
+		const r = await api.embedDocuments(missing.map((d) => ({ title: d.title, text: d.text })), { deadlineMs: left });
 		if (!r) {
-			const st = embeddingStatus();
+			const st = api.status();
 			// Server paused: nothing to start now. Otherwise the budget ran out, so the background build takes over.
-			if (st.retryAt || st.docRetryAt || st.state === "unreachable" || st.state === "invalid") return lexical(`교훈 벡터를 만들지 못함: ${embeddingStatusLine(st)}`);
+			if (st.retryAt || st.docRetryAt || st.state === "unreachable" || st.state === "invalid") return lexical(`교훈 벡터를 만들지 못함: ${api.statusLine(st)}`);
 			return background("시간 예산 안에 만들지 못함");
 		}
-		if (r.info.model !== query.info.model || r.info.docFormat !== query.info.docFormat) return lexical("서버의 모델이 도중에 바뀜");
+		if (r.info.model !== query.info.model || r.info.dim !== query.info.dim || r.info.docFormat !== query.info.docFormat) return lexical("서버의 모델이 도중에 바뀜");
 		const added = new Map(missing.map((d, i) => [d.key, r.vectors[i]] as const));
 		for (const [k, v] of added) vectors.set(k, v);
 		try {
 			// Wait for the cache lock only as long as this search's budget lasts, never past it.
-			const budgetLeft = config.timeoutMs - (Date.now() - t0);
+			const budgetLeft = timeoutMs - (Date.now() - t0);
 			writeVectors(dir, query.info, added, undefined, Math.min(INLINE_LOCK_WAIT_MS, budgetLeft));
 		} catch {
 			// The answer does not depend on the cache file; the next search or the background build writes the vectors.
@@ -315,7 +320,7 @@ async function semanticAnswer(
 	const limit = searchLimit(q.limit);
 	// One ranking serves both the answer and the old-default size: the best k are a prefix of the best max(k, SEARCH_LEGACY_LIMIT).
 	const noLimit = requestedSearchLimit(q.limit) === null;
-	const ranked = topK(query.vectors[0], scoped.map((d) => vectors.get(d.key)!), noLimit ? Math.max(limit, SEARCH_LEGACY_LIMIT) : limit);
+	const ranked = api.topK(query.vectors[0], scoped.map((d) => vectors.get(d.key)!), noLimit ? Math.max(limit, SEARCH_LEGACY_LIMIT) : limit);
 	const render = (n: number): { text: string; returned: number } => {
 		const top = ranked.slice(0, n);
 		const head = `검색 방식: 의미 검색 (${query.info.model}) · 교훈 ${scoped.length}개 중 ${top.length}개 표시`;

@@ -1,13 +1,16 @@
 // lesson_search with semantic ranking: the answer's first line, the fallback to word search with its
 // reason, the per-host vector cache, who may build it, and the wiring in index.ts.
 import { test, expect, beforeAll, afterAll, beforeEach } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import autolearn from "../index.ts";
-import { embeddingStatus, resetEmbeddingState } from "../embedding.ts";
+import {
+	EMBEDDING_CONNECT, EMBEDDING_MISSING, type EmbeddingApi, type EmbeddingConnect,
+	type EmbeddingInfo, type EmbeddingSettings, type EmbeddingStatus, type EmbedOptions,
+} from "../embedding-link.ts";
 import { serializeNote, searchLessons, type Note } from "../lessons.ts";
 import { cacheBase, INLINE_MAX, pendingBuild, searchLessonsSemantic, writeVectors } from "../semantic.ts";
-import { fakeServer } from "./fake-embed-server.ts";
 
 const repo = path.resolve(import.meta.dir, "..");
 let suiteDir: string;
@@ -26,7 +29,6 @@ afterAll(() => {
 	else process.env.PI_CODING_AGENT_DIR = saved.dir;
 	if (saved.child === undefined) delete process.env.PI_SUBAGENT_CHILD;
 	else process.env.PI_SUBAGENT_CHILD = saved.child;
-	resetEmbeddingState();
 	if (suiteDir) fs.rmSync(suiteDir, { recursive: true, force: true });
 });
 beforeEach(() => {
@@ -40,7 +42,6 @@ beforeEach(() => {
 	fs.mkdirSync(agentDir, { recursive: true });
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	delete process.env.PI_SUBAGENT_CHILD;
-	resetEmbeddingState();
 });
 
 const lesson = (title: string, body: string) => ({ title, meta: "2026-12-01 · app · laptop", body });
@@ -49,7 +50,64 @@ const writeNote = (topic: string, lessons: Note["lessons"]) => {
 	fs.mkdirSync(path.dirname(path.join(dir, "topics", `${topic}.md`)), { recursive: true });
 	fs.writeFileSync(path.join(dir, "topics", `${topic}.md`), serializeNote(note(topic, lessons)));
 };
-const useServer = (url: string, extra: object = {}) => fs.writeFileSync(path.join(agentDir, "embedding.json"), JSON.stringify({ mode: "on", url, timeoutMs: 1000, ...extra }));
+const CONCEPTS: string[][] = [
+	["car", "automobile", "vehicle"],
+	["build", "compile", "assemble"],
+	["fail", "error", "break"],
+	["sign", "codesign", "signature"],
+	["retry", "again", "repeat"],
+	["vault", "notes", "obsidian"],
+];
+const DIM = 768;
+
+function encode(text: string): Float32Array {
+	const v = new Float32Array(DIM);
+	for (const w of text.toLowerCase().split(/[^a-z가-힣0-9]+/).filter(Boolean)) {
+		const c = CONCEPTS.findIndex((group) => group.includes(w));
+		let h = 0;
+		for (const ch of w) h = (h * 31 + ch.codePointAt(0)!) % (DIM - CONCEPTS.length);
+		v[c >= 0 ? c : CONCEPTS.length + h] += c >= 0 ? 2 : 1;
+	}
+	const n = Math.hypot(...v) || 1;
+	return v.map((x) => x / n);
+}
+
+function fakeEmbedding(opts: Partial<EmbeddingSettings> = {}) {
+	const settings: EmbeddingSettings = { mode: "on", url: "http://server.example:18765", timeoutMs: 1000, ...opts };
+	const info: EmbeddingInfo = { model: "test/embed-1", dim: DIM, docFormat: "title: {title} | text: {text}", queryPrompt: "SearchQuery" };
+	const status: EmbeddingStatus = { state: "ok" };
+	const docTitles: string[] = [];
+	const docCalls: (EmbedOptions | undefined)[] = [];
+	const queryCalls: (EmbedOptions | undefined)[] = [];
+	let probes = 0;
+	const result = (texts: string[]) => ({ info: { ...info }, vectors: texts.map((text) => encode(text).slice(0, info.dim)), ms: 1 });
+	const cosine: EmbeddingApi["cosine"] = (a, b) => Array.from(a).reduce((dot, x, i) => dot + x * b[i], 0) / ((Math.hypot(...Array.from(a)) * Math.hypot(...Array.from(b))) || 1);
+	const api: EmbeddingApi = {
+		version: 1, provider: "test", dim: DIM, maxBatch: 64, cosine,
+		settings: () => settings,
+		status: () => status,
+		statusLine: (st = status) => st.error ?? `연결됨 (${info.model})`,
+		probe: async () => { probes++; return status; },
+		embedQueries: async (texts, options) => {
+			queryCalls.push(options);
+			if (settings.mode === "on" && settings.url && !settings.invalid && status.state === "ok") return result(texts);
+		},
+		embedDocuments: async (docs, options) => {
+			docCalls.push(options);
+			docTitles.push(...docs.map((d) => d.title));
+			return result(docs.map((d) => `${d.title} ${d.text}`));
+		},
+		topK: (q, vectors, k) => vectors.map((v, index) => ({ index, score: cosine(q, v) })).sort((a, b) => b.score - a.score).slice(0, k),
+	};
+	return { api, info, settings, status, queryCalls, docCalls, docTitles, probes: () => probes };
+}
+
+const search = (
+	embedding: NonNullable<Parameters<typeof searchLessonsSemantic>[2]>["embedding"],
+	q: Parameters<typeof searchLessonsSemantic>[1],
+	opts: { child?: boolean } = {},
+) => searchLessonsSemantic(dir, q, { ...opts, embedding });
+
 const files = (root: string): string[] => fs.readdirSync(root, { recursive: true, withFileTypes: true }).filter((d) => d.isFile()).map((d) => path.join(d.parentPath, d.name)).sort();
 const firstLine = (s: string) => s.split("\n")[0];
 const titles = (s: string) => [...s.matchAll(/^### \S+ › (.+)$/gm)].map((m) => m[1]);
@@ -61,308 +119,265 @@ const seed = () => {
 
 test("semantic: lessons are ranked by meaning, not by shared words, and the first line says so", async () => {
 	seed();
-	const s = fakeServer();
-	try {
-		useServer(s.url);
-		const q = { query: "vehicle again" };
-		// No lesson has the words "vehicle" or "again": the word search finds nothing.
-		expect(searchLessons(dir, q)).toContain("일치하는 교훈이 없습니다");
-		const out = await searchLessonsSemantic(dir, q);
-		expect(firstLine(out)).toBe("검색 방식: 의미 검색 (test/embed-1) · 교훈 4개 중 4개 표시");
-		expect(titles(out)[0]).toBe("garage");
-		expect(titles(out)).toHaveLength(4);
-		expect(titles(await searchLessonsSemantic(dir, { query: "vehicle again", limit: 2 }))).toHaveLength(2);
-		// topic scope
-		const scoped = await searchLessonsSemantic(dir, { query: "vehicle again", topic: "ios" });
-		expect(titles(scoped).sort()).toEqual(["signing", "simulator"]);
-		expect(firstLine(scoped)).toContain("교훈 2개 중 2개");
-		// an unknown topic has nothing to rank: word search answers and says why
-		expect(firstLine(await searchLessonsSemantic(dir, { query: "vehicle", topic: "nope" }))).toContain("이유: 검색할 교훈이 없음");
-	} finally {
-		s.stop();
-	}
+	const s = fakeEmbedding();
+	const q = { query: "vehicle again" };
+	// No lesson has the words "vehicle" or "again": the word search finds nothing.
+	expect(searchLessons(dir, q)).toContain("일치하는 교훈이 없습니다");
+	const out = await search(s.api, q);
+	expect(firstLine(out)).toBe("검색 방식: 의미 검색 (test/embed-1) · 교훈 4개 중 4개 표시");
+	expect(titles(out)[0]).toBe("garage");
+	expect(titles(out)).toHaveLength(4);
+	expect(titles(await search(s.api, { query: "vehicle again", limit: 2 }))).toHaveLength(2);
+	// topic scope
+	const scoped = await search(s.api, { query: "vehicle again", topic: "ios" });
+	expect(titles(scoped).sort()).toEqual(["signing", "simulator"]);
+	expect(firstLine(scoped)).toContain("교훈 2개 중 2개");
+	// an unknown topic has nothing to rank: word search answers and says why
+	expect(firstLine(await search(s.api, { query: "vehicle", topic: "nope" }))).toContain("이유: 검색할 교훈이 없음");
 });
 
 test("semantic: the 8KB cap and an empty query behave as before", async () => {
 	writeNote("big", Array.from({ length: 20 }, (_, i) => lesson(`l${i}`, `car ${"x".repeat(900)} ${i}`)));
-	const s = fakeServer();
-	try {
-		useServer(s.url);
-		await searchLessonsSemantic(dir, { query: "car" }); // 20 > 16: starts the fill
-		await pendingBuild(dir);
-		const out = await searchLessonsSemantic(dir, { query: "car", limit: 20 });
-		expect(firstLine(out)).toContain("의미 검색");
-		expect(Buffer.byteLength(out)).toBeLessThanOrEqual(8 * 1024);
-		expect(out).toContain("8KB에서 잘림");
-		// An empty query lists titles exactly like searchLessons, with no method line.
-		expect(await searchLessonsSemantic(dir, { query: "", topic: "big" })).toBe(searchLessons(dir, { query: "", topic: "big" }));
-		expect(await searchLessonsSemantic(dir, { query: "  " })).toBe(searchLessons(dir, { query: "  " }));
-	} finally {
-		s.stop();
-	}
+	const s = fakeEmbedding();
+	await search(s.api, { query: "car" }); // 20 > 16: starts the fill
+	await pendingBuild(dir);
+	const out = await search(s.api, { query: "car", limit: 20 });
+	expect(firstLine(out)).toContain("의미 검색");
+	expect(Buffer.byteLength(out)).toBeLessThanOrEqual(8 * 1024);
+	expect(out).toContain("8KB에서 잘림");
+	// An empty query lists titles exactly like searchLessons, with no method line.
+	expect(await search(s.api, { query: "", topic: "big" })).toBe(searchLessons(dir, { query: "", topic: "big" }));
+	expect(await search(s.api, { query: "  " })).toBe(searchLessons(dir, { query: "  " }));
 });
 
-test("fallback: off, unset, invalid, unreachable and loading all answer with the word search and the reason", async () => {
+
+
+test("fallback: no provider, off, unset, invalid, unreachable and loading share the word-search path", async () => {
 	seed();
-	const lexical = searchLessons(dir, { query: "codesign" });
-	const check = async (reason: string) => {
-		const out = await searchLessonsSemantic(dir, { query: "codesign" });
-		expect(firstLine(out).startsWith("검색 방식: 단어 검색 (이유: ")).toBe(true);
-		expect(firstLine(out)).toContain(reason);
+	const q = { query: "codesign" };
+	const lexical = searchLessons(dir, q);
+	const check = async (api: EmbeddingApi | undefined, reason: string) => {
+		const out = await search(api, q);
+		expect(firstLine(out)).toBe(`검색 방식: 단어 검색 (이유: ${reason})`);
 		expect(out.split("\n").slice(2).join("\n")).toBe(lexical);
 	};
-	await check("임베딩 서버 주소가 설정되지 않음"); // no embedding.json
-	fs.writeFileSync(path.join(agentDir, "embedding.json"), JSON.stringify({ mode: "off", url: "http://server.example:18765" }));
-	await check("임베딩 검색이 꺼져 있음");
-	fs.writeFileSync(path.join(agentDir, "embedding.json"), "{bad");
-	await check("임베딩 설정 파일을 쓸 수 없음");
-	const dead = fakeServer();
-	const deadUrl = dead.url;
-	dead.stop();
-	useServer(deadUrl);
-	resetEmbeddingState();
-	const t0 = Date.now();
-	await check("임베딩 서버를 쓸 수 없음: 연결할 수 없음");
-	expect(Date.now() - t0).toBeLessThan(2000);
-	const loading = fakeServer({ loading: true });
-	try {
-		useServer(loading.url);
-		resetEmbeddingState();
-		await check("서버가 모델을 읽는 중");
-	} finally {
-		loading.stop();
-	}
+	const unset = fakeEmbedding({ url: "" });
+	await check(undefined, EMBEDDING_MISSING);
+	await check(fakeEmbedding({ mode: "off" }).api, "임베딩 검색이 꺼져 있음");
+	await check(unset.api, "임베딩 서버 주소가 설정되지 않음");
+	// An unset provider still sees the first search and can offer setup.
+	expect(unset.queryCalls).toEqual([{ deadlineMs: 1000 }]);
+	await check(fakeEmbedding({ invalid: "invalid JSON" }).api, "임베딩 설정 파일을 쓸 수 없음: invalid JSON");
+	const failed = fakeEmbedding();
+	Object.assign(failed.status, { state: "unreachable", error: "연결할 수 없음" });
+	await check(failed.api, "임베딩 서버를 쓸 수 없음: 연결할 수 없음");
+	Object.assign(failed.status, { state: "loading", error: "서버가 모델을 읽는 중" });
+	await check(failed.api, "임베딩 서버를 쓸 수 없음: 서버가 모델을 읽는 중");
 });
 
-test("fallback: a server that stops answering mid-session costs one failed call, then nothing", async () => {
-	seed();
-	const s = fakeServer();
-	useServer(s.url);
-	expect(firstLine(await searchLessonsSemantic(dir, { query: "automobile" }))).toContain("의미 검색");
-	s.stop();
-	const t0 = Date.now();
-	expect(firstLine(await searchLessonsSemantic(dir, { query: "automobile" }))).toContain("단어 검색");
-	expect(Date.now() - t0).toBeLessThan(2000);
-	const t1 = Date.now();
-	expect(firstLine(await searchLessonsSemantic(dir, { query: "automobile" }))).toContain("5분 뒤 다시 시도");
-	expect(Date.now() - t1).toBeLessThan(100);
+test("cache: a version-1 cache written before the provider migration is reused without embedding documents", async () => {
+	const l = lesson("garage", "the automobile needs checks");
+	writeNote("tools", [l]);
+	const { api, info, docCalls } = fakeEmbedding();
+	const key = createHash("sha256").update(JSON.stringify([info.model, info.docFormat, l.title, "tools", l.body])).digest("hex");
+	const vaultKey = createHash("sha256").update(dir).digest("hex");
+	const file = path.join(agentDir, "cache", "autolearn-embeddings", `${vaultKey}.json`);
+	const vector = Buffer.alloc(768 * 4);
+	vector.writeFloatLE(1, 0);
+	const old = JSON.stringify({ version: 1, model: info.model, dim: 768, docFormat: info.docFormat, vectors: { [key]: vector.toString("base64") } });
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	fs.writeFileSync(file, old);
+	const out = await search(api, { query: "vehicle" });
+	expect(firstLine(out)).toContain("의미 검색");
+	expect(titles(out)).toEqual(["garage"]);
+	expect(docCalls).toHaveLength(0);
+	expect(fs.readFileSync(file, "utf8")).toBe(old);
 });
 
 test("cache: only changed lessons are embedded again; the cache lives outside the vault", async () => {
 	seed();
 	const before = files(vault);
-	const s = fakeServer();
-	try {
-		useServer(s.url);
-		await searchLessonsSemantic(dir, { query: "vehicle" });
-		expect(s.docTitles.sort()).toEqual(["garage", "misc", "signing", "simulator"]);
-		expect(fs.existsSync(`${cacheBase(dir)}.json`)).toBe(true);
-		expect(cacheBase(dir).startsWith(path.join(agentDir, "cache", "autolearn-embeddings"))).toBe(true);
-		s.docTitles.length = 0;
-		await searchLessonsSemantic(dir, { query: "build" });
-		expect(s.docTitles).toEqual([]);
-		// One body changes, one lesson is added, one is deleted: two are embedded.
-		writeNote("tools", [lesson("garage", "the automobile needs repeat checks, and more"), lesson("fresh", "a new car lesson")]);
-		await searchLessonsSemantic(dir, { query: "build" });
-		expect(s.docTitles.sort()).toEqual(["fresh", "garage"]);
-		s.docTitles.length = 0;
-		await searchLessonsSemantic(dir, { query: "build" });
-		expect(s.docTitles).toEqual([]);
-		// Moving a lesson to another topic changes its key too.
-		writeNote("ios", [lesson("signing", "codesign fails on the first build, retry")]);
-		writeNote("tools", [lesson("garage", "the automobile needs repeat checks, and more"), lesson("fresh", "a new car lesson"), lesson("simulator", "the vault notes folder syncs")]);
-		await searchLessonsSemantic(dir, { query: "build" });
-		expect(s.docTitles).toEqual(["simulator"]);
-		expect(files(vault).filter((f) => !f.startsWith(path.join(dir, "topics")))).toEqual(before.filter((f) => !f.startsWith(path.join(dir, "topics"))));
-	} finally {
-		s.stop();
-	}
+	const s = fakeEmbedding();
+	await search(s.api, { query: "vehicle" });
+	expect(s.docTitles.sort()).toEqual(["garage", "misc", "signing", "simulator"]);
+	expect(fs.existsSync(`${cacheBase(dir)}.json`)).toBe(true);
+	expect(cacheBase(dir).startsWith(path.join(agentDir, "cache", "autolearn-embeddings"))).toBe(true);
+	s.docTitles.length = 0;
+	await search(s.api, { query: "build" });
+	expect(s.docTitles).toEqual([]);
+	// One body changes, one lesson is added, one is deleted: two are embedded.
+	writeNote("tools", [lesson("garage", "the automobile needs repeat checks, and more"), lesson("fresh", "a new car lesson")]);
+	await search(s.api, { query: "build" });
+	expect(s.docTitles.sort()).toEqual(["fresh", "garage"]);
+	s.docTitles.length = 0;
+	await search(s.api, { query: "build" });
+	expect(s.docTitles).toEqual([]);
+	// Moving a lesson to another topic changes its key too.
+	writeNote("ios", [lesson("signing", "codesign fails on the first build, retry")]);
+	writeNote("tools", [lesson("garage", "the automobile needs repeat checks, and more"), lesson("fresh", "a new car lesson"), lesson("simulator", "the vault notes folder syncs")]);
+	await search(s.api, { query: "build" });
+	expect(s.docTitles).toEqual(["simulator"]);
+	expect(files(vault).filter((f) => !f.startsWith(path.join(dir, "topics")))).toEqual(before.filter((f) => !f.startsWith(path.join(dir, "topics"))));
 });
 
-test("cache: a changed model or document format drops the cache and every lesson is embedded again", async () => {
+test("cache: a changed model, dimension or document format drops the cache and every lesson is embedded again", async () => {
 	seed();
-	const s = fakeServer();
-	try {
-		useServer(s.url);
-		await searchLessonsSemantic(dir, { query: "vehicle" });
-		const file = `${cacheBase(dir)}.json`;
-		expect(JSON.parse(fs.readFileSync(file, "utf8"))).toMatchObject({ model: "test/embed-1", dim: 768, docFormat: "title: {title} | text: {text}" });
-		s.docTitles.length = 0;
-		s.opt.model = "test/embed-2";
-		resetEmbeddingState(s.url); // the client looks at the server again, as it does every ten minutes
-		await searchLessonsSemantic(dir, { query: "vehicle" });
-		expect(s.docTitles).toHaveLength(4);
-		expect(JSON.parse(fs.readFileSync(file, "utf8")).model).toBe("test/embed-2");
-		s.docTitles.length = 0;
-		s.opt.docFormat = "other: {title} {text}";
-		resetEmbeddingState(s.url);
-		await searchLessonsSemantic(dir, { query: "vehicle" });
-		expect(s.docTitles).toHaveLength(4);
-		expect(JSON.parse(fs.readFileSync(file, "utf8")).docFormat).toBe("other: {title} {text}");
-	} finally {
-		s.stop();
-	}
+	const s = fakeEmbedding();
+	await search(s.api, { query: "vehicle" });
+	const file = `${cacheBase(dir)}.json`;
+	expect(JSON.parse(fs.readFileSync(file, "utf8"))).toMatchObject({ model: "test/embed-1", dim: 768, docFormat: "title: {title} | text: {text}" });
+	s.docTitles.length = 0;
+	s.info.model = "test/embed-2";
+	await search(s.api, { query: "vehicle" });
+	expect(s.docTitles).toHaveLength(4);
+	expect(JSON.parse(fs.readFileSync(file, "utf8")).model).toBe("test/embed-2");
+	s.docTitles.length = 0;
+	s.info.docFormat = "other: {title} {text}";
+	await search(s.api, { query: "vehicle" });
+	expect(s.docTitles).toHaveLength(4);
+	expect(JSON.parse(fs.readFileSync(file, "utf8")).docFormat).toBe("other: {title} {text}");
+	s.docTitles.length = 0;
+	s.info.dim = 512;
+	await search(s.api, { query: "vehicle" });
+	expect(s.docTitles).toHaveLength(4);
+	expect(JSON.parse(fs.readFileSync(file, "utf8")).dim).toBe(512);
 });
 
 test("cache: many missing lessons are answered by word search while the cache fills in the background", async () => {
 	writeNote("many", Array.from({ length: INLINE_MAX + 5 }, (_, i) => lesson(`item ${i}`, `car number ${i}`)));
-	const s = fakeServer();
-	try {
-		useServer(s.url);
-		const first = await searchLessonsSemantic(dir, { query: "car" });
-		expect(firstLine(first)).toContain(`이유: 교훈 ${INLINE_MAX + 5}개의 벡터가 아직 없음 (백그라운드에서 만드는 중)`);
-		await pendingBuild(dir);
-		expect(pendingBuild(dir)).toBeUndefined();
-		expect(s.docTitles).toHaveLength(INLINE_MAX + 5);
-		expect(fs.existsSync(`${cacheBase(dir)}.build.lock`)).toBe(false);
-		s.docTitles.length = 0;
-		expect(firstLine(await searchLessonsSemantic(dir, { query: "car" }))).toContain("의미 검색");
-		expect(s.docTitles).toEqual([]);
-		// Stale vectors are dropped by the next build: delete half of the lessons, add many new ones.
-		writeNote("many", Array.from({ length: INLINE_MAX + 2 }, (_, i) => lesson(`new ${i}`, `automobile ${i}`)));
-		await searchLessonsSemantic(dir, { query: "car" });
-		await pendingBuild(dir);
-		expect(Object.keys(JSON.parse(fs.readFileSync(`${cacheBase(dir)}.json`, "utf8")).vectors)).toHaveLength(INLINE_MAX + 2);
-	} finally {
-		s.stop();
-	}
+	const s = fakeEmbedding();
+	const first = await search(s.api, { query: "car" });
+	expect(firstLine(first)).toContain(`이유: 교훈 ${INLINE_MAX + 5}개의 벡터가 아직 없음 (백그라운드에서 만드는 중)`);
+	await pendingBuild(dir);
+	expect(pendingBuild(dir)).toBeUndefined();
+	expect(s.docTitles).toHaveLength(INLINE_MAX + 5);
+	expect(fs.existsSync(`${cacheBase(dir)}.build.lock`)).toBe(false);
+	s.docTitles.length = 0;
+	expect(firstLine(await search(s.api, { query: "car" }))).toContain("의미 검색");
+	expect(s.docTitles).toEqual([]);
+	// Stale vectors are dropped by the next build: delete half of the lessons, add many new ones.
+	writeNote("many", Array.from({ length: INLINE_MAX + 2 }, (_, i) => lesson(`new ${i}`, `automobile ${i}`)));
+	await search(s.api, { query: "car" });
+	await pendingBuild(dir);
+	expect(Object.keys(JSON.parse(fs.readFileSync(`${cacheBase(dir)}.json`, "utf8")).vectors)).toHaveLength(INLINE_MAX + 2);
 });
 
 test("cache: one session per host builds; a live lock keeps others out and a dead one is taken over", async () => {
 	writeNote("many", Array.from({ length: INLINE_MAX + 3 }, (_, i) => lesson(`item ${i}`, `car number ${i}`)));
-	const s = fakeServer();
-	try {
-		useServer(s.url);
-		const lock = `${cacheBase(dir)}.build.lock`;
-		fs.mkdirSync(path.dirname(lock), { recursive: true });
-		fs.writeFileSync(lock, `${process.pid}\n`); // held by a live process (this one stands in for another session)
-		const held = await searchLessonsSemantic(dir, { query: "car" });
-		expect(firstLine(held)).toContain("다른 세션이 만드는 중");
-		expect(pendingBuild(dir)).toBeUndefined();
-		expect(s.docTitles).toEqual([]);
-		fs.writeFileSync(lock, "999999\n"); // its holder is gone
-		const taken = await searchLessonsSemantic(dir, { query: "car" });
-		expect(firstLine(taken)).toContain("백그라운드에서 만드는 중");
-		await pendingBuild(dir);
-		expect(s.docTitles).toHaveLength(INLINE_MAX + 3);
-		// A lock nobody touched for minutes is stale even if the pid is alive.
-		fs.writeFileSync(lock, `${process.pid}\n`);
-		const old = new Date(Date.now() - 10 * 60_000);
-		fs.utimesSync(lock, old, old);
-		writeNote("many", Array.from({ length: INLINE_MAX + 3 }, (_, i) => lesson(`other ${i}`, `car other ${i}`)));
-		await searchLessonsSemantic(dir, { query: "car" });
-		await pendingBuild(dir);
-		expect(s.docTitles).toHaveLength(2 * (INLINE_MAX + 3));
-	} finally {
-		s.stop();
-	}
+	const s = fakeEmbedding();
+	const lock = `${cacheBase(dir)}.build.lock`;
+	fs.mkdirSync(path.dirname(lock), { recursive: true });
+	fs.writeFileSync(lock, `${process.pid}\n`); // held by a live process (this one stands in for another session)
+	const held = await search(s.api, { query: "car" });
+	expect(firstLine(held)).toContain("다른 세션이 만드는 중");
+	expect(pendingBuild(dir)).toBeUndefined();
+	expect(s.docTitles).toEqual([]);
+	fs.writeFileSync(lock, "999999\n"); // its holder is gone
+	const taken = await search(s.api, { query: "car" });
+	expect(firstLine(taken)).toContain("백그라운드에서 만드는 중");
+	await pendingBuild(dir);
+	expect(s.docTitles).toHaveLength(INLINE_MAX + 3);
+	// A lock nobody touched for minutes is stale even if the pid is alive.
+	fs.writeFileSync(lock, `${process.pid}\n`);
+	const old = new Date(Date.now() - 10 * 60_000);
+	fs.utimesSync(lock, old, old);
+	writeNote("many", Array.from({ length: INLINE_MAX + 3 }, (_, i) => lesson(`other ${i}`, `car other ${i}`)));
+	await search(s.api, { query: "car" });
+	await pendingBuild(dir);
+	expect(s.docTitles).toHaveLength(2 * (INLINE_MAX + 3));
 });
 
 test("cache: a build lock whose pid cannot be read yet is left alone for a short while, then taken over", async () => {
 	writeNote("many", Array.from({ length: INLINE_MAX + 3 }, (_, i) => lesson(`item ${i}`, `car number ${i}`)));
-	const s = fakeServer();
-	try {
-		useServer(s.url);
-		const lock = `${cacheBase(dir)}.build.lock`;
-		fs.mkdirSync(path.dirname(lock), { recursive: true });
-		fs.writeFileSync(lock, ""); // just created by another session, pid not written yet
-		const fresh = await searchLessonsSemantic(dir, { query: "car" });
-		expect(firstLine(fresh)).toContain("다른 세션이 만드는 중");
-		expect(pendingBuild(dir)).toBeUndefined();
-		expect(fs.readFileSync(lock, "utf8")).toBe("");
-		const old = new Date(Date.now() - 30_000);
-		fs.utimesSync(lock, old, old); // nobody filled it in for a long time
-		expect(firstLine(await searchLessonsSemantic(dir, { query: "car" }))).toContain("백그라운드에서 만드는 중");
-		await pendingBuild(dir);
-		expect(s.docTitles).toHaveLength(INLINE_MAX + 3);
-	} finally {
-		s.stop();
-	}
+	const s = fakeEmbedding();
+	const lock = `${cacheBase(dir)}.build.lock`;
+	fs.mkdirSync(path.dirname(lock), { recursive: true });
+	fs.writeFileSync(lock, ""); // just created by another session, pid not written yet
+	const fresh = await search(s.api, { query: "car" });
+	expect(firstLine(fresh)).toContain("다른 세션이 만드는 중");
+	expect(pendingBuild(dir)).toBeUndefined();
+	expect(fs.readFileSync(lock, "utf8")).toBe("");
+	const old = new Date(Date.now() - 30_000);
+	fs.utimesSync(lock, old, old); // nobody filled it in for a long time
+	expect(firstLine(await search(s.api, { query: "car" }))).toContain("백그라운드에서 만드는 중");
+	await pendingBuild(dir);
+	expect(s.docTitles).toHaveLength(INLINE_MAX + 3);
 });
 
 test("budget: a busy cache lock is not waited for once the budget is spent, and never past it; the vectors are saved later", async () => {
 	seed();
-	const s = fakeServer();
-	try {
-		useServer(s.url);
-		const first = await searchLessonsSemantic(dir, { query: "car" }); // warms the server info; vectors are saved
-		expect(firstLine(first)).toContain("의미 검색");
-		const lock = `${cacheBase(dir)}.json.lock`;
-		fs.writeFileSync(lock, `${process.pid}\n`); // a fresh lock held by another session
-		const info = { model: "test/embed-1", dim: 768, docFormat: "title: {title} | text: {text}" };
-		const t0 = Date.now();
-		expect(() => writeVectors(dir, info, new Map([["k", new Float32Array(768)]]), undefined, 0)).toThrow();
-		expect(Date.now() - t0).toBeLessThan(100);
-		expect(fs.readFileSync(lock, "utf8")).toBe(`${process.pid}\n`);
-		// A search with an uncached lesson waits for that lock at most for what is left of its budget, then answers.
-		writeNote("extra", [lesson("fresh", "a new automobile lesson")]);
-		const t1 = Date.now();
-		const second = await searchLessonsSemantic(dir, { query: "car" });
-		expect(firstLine(second)).toContain("의미 검색");
-		expect(Date.now() - t1).toBeLessThan(1000 + MARGIN_MS);
-		fs.rmSync(lock);
-		const vectors = JSON.parse(fs.readFileSync(`${cacheBase(dir)}.json`, "utf8")).vectors;
-		expect(Object.keys(vectors)).toHaveLength(4); // the new lesson was not saved; the next search does
-	} finally {
-		s.stop();
-	}
+	const s = fakeEmbedding();
+	const first = await search(s.api, { query: "car" }); // warms the server info; vectors are saved
+	expect(firstLine(first)).toContain("의미 검색");
+	const lock = `${cacheBase(dir)}.json.lock`;
+	fs.writeFileSync(lock, `${process.pid}\n`); // a fresh lock held by another session
+	const t0 = Date.now();
+	expect(() => writeVectors(dir, s.info, new Map([["k", new Float32Array(768)]]), undefined, 0)).toThrow();
+	expect(Date.now() - t0).toBeLessThan(100);
+	expect(fs.readFileSync(lock, "utf8")).toBe(`${process.pid}\n`);
+	// A search with an uncached lesson waits for that lock at most for what is left of its budget, then answers.
+	writeNote("extra", [lesson("fresh", "a new automobile lesson")]);
+	const t1 = Date.now();
+	const second = await search(s.api, { query: "car" });
+	expect(firstLine(second)).toContain("의미 검색");
+	expect(Date.now() - t1).toBeLessThan(1000 + MARGIN_MS);
+	fs.rmSync(lock);
+	const vectors = JSON.parse(fs.readFileSync(`${cacheBase(dir)}.json`, "utf8")).vectors;
+	expect(Object.keys(vectors)).toHaveLength(4); // the new lesson was not saved; the next search does
 });
 
 test("budget: while this process builds the vault, a search does not embed documents inline", async () => {
 	writeNote("many", Array.from({ length: INLINE_MAX + 4 }, (_, i) => lesson(`item ${i}`, `car number ${i}`)));
 	writeNote("few", [lesson("one", "automobile alone"), lesson("two", "vehicle alone")]);
-	const s = fakeServer({ docDelayMs: 700 });
+	const s = fakeEmbedding({ timeoutMs: 5000 });
+	const gate = Promise.withResolvers<void>();
+	const docs = s.api.embedDocuments;
+	s.api.embedDocuments = async (...args) => {
+		await gate.promise;
+		return docs(...args);
+	};
 	try {
-		useServer(s.url, { timeoutMs: 5000 });
-		const first = await searchLessonsSemantic(dir, { query: "car", topic: "many" });
+		const first = await search(s.api, { query: "car", topic: "many" });
 		expect(firstLine(first)).toContain("백그라운드에서 만드는 중");
 		expect(pendingBuild(dir)).toBeDefined();
-		const before = s.docTitles.length;
-		const t0 = Date.now();
-		const second = await searchLessonsSemantic(dir, { query: "car", topic: "few" }); // 2 missing: small enough for inline
+		const second = await search(s.api, { query: "car", topic: "few" });
 		expect(firstLine(second)).toContain("교훈 2개의 벡터가 아직 없음 (백그라운드에서 만드는 중)");
-		expect(Date.now() - t0).toBeLessThan(500);
-		expect(s.docTitles.slice(before)).not.toContain("one");
-		await pendingBuild(dir);
 	} finally {
-		s.stop();
+		gate.resolve();
+		await pendingBuild(dir);
 	}
+	expect(s.docCalls).toEqual([{ timeoutMs: 30_000, batch: 16 }, { timeoutMs: 30_000, batch: 16 }]);
 });
 
 test("child: a subagent child uses cached vectors and never embeds documents or writes the cache", async () => {
 	seed();
-	const s = fakeServer();
-	try {
-		useServer(s.url);
-		const cold = await searchLessonsSemantic(dir, { query: "vehicle" }, { child: true });
-		expect(firstLine(cold)).toContain("이유: 교훈 4개의 벡터가 캐시에 없음");
-		expect(s.docTitles).toEqual([]);
-		expect(fs.existsSync(`${cacheBase(dir)}.json`)).toBe(false);
-		// A parent session fills the cache; the child then ranks by meaning without a document request.
-		await searchLessonsSemantic(dir, { query: "vehicle" });
-		const docRequests = s.embedRequests().filter((r) => r.body.kind === "document").length;
-		const warm = await searchLessonsSemantic(dir, { query: "vehicle" }, { child: true });
-		expect(firstLine(warm)).toContain("의미 검색");
-		expect(s.embedRequests().filter((r) => r.body.kind === "document")).toHaveLength(docRequests);
-		// A lesson changed after that: the child falls back instead of embedding it, and does not touch the cache.
-		const cacheBefore = fs.readFileSync(`${cacheBase(dir)}.json`, "utf8");
-		writeNote("tools", [lesson("garage", "changed body"), lesson("misc", "unrelated words about weather")]);
-		const changed = await searchLessonsSemantic(dir, { query: "vehicle" }, { child: true });
-		expect(firstLine(changed)).toContain("교훈 1개의 벡터가 캐시에 없음");
-		expect(fs.readFileSync(`${cacheBase(dir)}.json`, "utf8")).toBe(cacheBefore);
-		// Many missing: the child does not start a build either.
-		writeNote("many", Array.from({ length: INLINE_MAX + 3 }, (_, i) => lesson(`item ${i}`, `car ${i}`)));
-		await searchLessonsSemantic(dir, { query: "vehicle" }, { child: true });
-		expect(pendingBuild(dir)).toBeUndefined();
-		expect(fs.existsSync(`${cacheBase(dir)}.build.lock`)).toBe(false);
-	} finally {
-		s.stop();
-	}
+	const s = fakeEmbedding();
+	const cold = await search(s.api, { query: "vehicle" }, { child: true });
+	expect(firstLine(cold)).toContain("이유: 교훈 4개의 벡터가 캐시에 없음");
+	expect(s.docTitles).toEqual([]);
+	expect(fs.existsSync(`${cacheBase(dir)}.json`)).toBe(false);
+	// A parent session fills the cache; the child then ranks by meaning without a document request.
+	await search(s.api, { query: "vehicle" });
+	const docRequests = s.docCalls.length;
+	const warm = await search(s.api, { query: "vehicle" }, { child: true });
+	expect(firstLine(warm)).toContain("의미 검색");
+	expect(s.docCalls).toHaveLength(docRequests);
+	// A lesson changed after that: the child falls back instead of embedding it, and does not touch the cache.
+	const cacheBefore = fs.readFileSync(`${cacheBase(dir)}.json`, "utf8");
+	writeNote("tools", [lesson("garage", "changed body"), lesson("misc", "unrelated words about weather")]);
+	const changed = await search(s.api, { query: "vehicle" }, { child: true });
+	expect(firstLine(changed)).toContain("교훈 1개의 벡터가 캐시에 없음");
+	expect(fs.readFileSync(`${cacheBase(dir)}.json`, "utf8")).toBe(cacheBefore);
+	// Many missing: the child does not start a build either.
+	writeNote("many", Array.from({ length: INLINE_MAX + 3 }, (_, i) => lesson(`item ${i}`, `car ${i}`)));
+	await search(s.api, { query: "vehicle" }, { child: true });
+	expect(pendingBuild(dir)).toBeUndefined();
+	expect(fs.existsSync(`${cacheBase(dir)}.build.lock`)).toBe(false);
 });
 
 // ---------------------------------------------------------------- wiring in index.ts
 
-function fakePi(hasUI: boolean, ui: object = {}) {
+function fakePi(hasUI: boolean, provider: () => EmbeddingApi | undefined, ui: object = {}) {
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	const handlers = new Map<string, ((e: any, c: any) => unknown)[]>();
 	const tools = new Map<string, any>();
@@ -378,7 +393,11 @@ function fakePi(hasUI: boolean, ui: object = {}) {
 		setActiveTools: (a: string[]) => void (active = a),
 		sendMessage: () => {},
 		appendEntry: (customType: string, data: unknown) => void entries.push({ customType, data }),
-		events: { on: () => {}, emit: () => {} },
+		events: { on: () => {}, emit: (channel: string, req: EmbeddingConnect) => {
+			if (channel !== EMBEDDING_CONNECT || req.want !== 1) return;
+			const api = provider();
+			if (api) req.reply(api);
+		} },
 	};
 	const entries: { customType: string; data: any }[] = [];
 	const notes: string[] = [];
@@ -397,173 +416,155 @@ const configure = () => fs.writeFileSync(path.join(agentDir, "autolearn.json"), 
 test("wiring: lesson_search answers with the method line, and /autolearn status has an embedding line", async () => {
 	seed();
 	configure();
-	const s = fakeServer();
+	const s = fakeEmbedding();
+	let provider: EmbeddingApi | undefined;
+	const f = fakePi(false, () => provider);
+	await f.emit("session_start");
+	const tool = f.tools.get("lesson_search");
+	const off = await tool.execute("1", { query: "codesign" });
+	expect(firstLine(off.content[0].text)).toBe(`검색 방식: 단어 검색 (이유: ${EMBEDDING_MISSING})`);
+	await f.commands.get("autolearn").handler("status", f.ctx);
+	expect(f.notes.at(-1)).toContain(`embedding: ${EMBEDDING_MISSING}`);
+	provider = s.api;
+	const on = await tool.execute("2", { query: "vehicle again" });
+	expect(firstLine(on.content[0].text)).toContain("의미 검색");
+	expect(titles(on.content[0].text)[0]).toBe("garage");
+	await f.commands.get("autolearn").handler("status", f.ctx);
+	expect(f.notes.at(-1)).toContain("embedding: 연결됨 (test/embed-1)");
+});
+
+test("wiring: a background build asks the current bus before each batch and stops on reload", async () => {
+	writeNote("many", Array.from({ length: INLINE_MAX + 3 }, (_, i) => lesson(`item ${i}`, `car ${i}`)));
+	configure();
+	const s = fakeEmbedding();
+	const gate = Promise.withResolvers<void>();
+	const docs = s.api.embedDocuments;
+	s.api.embedDocuments = async (...args) => {
+		await gate.promise;
+		return docs(...args);
+	};
+	let stale = false;
+	const f = fakePi(false, () => {
+		if (stale) throw new Error("extension unloaded");
+		return s.api;
+	});
+	await f.emit("session_start");
 	try {
-		const f = fakePi(false);
-		await f.emit("session_start");
-		const tool = f.tools.get("lesson_search");
-		const off = await tool.execute("1", { query: "codesign" });
-		expect(off.content[0].text).toContain("검색 방식: 단어 검색 (이유: 임베딩 서버 주소가 설정되지 않음)");
-		useServer(s.url);
-		const on = await tool.execute("2", { query: "vehicle again" });
-		expect(firstLine(on.content[0].text)).toContain("의미 검색");
-		expect(titles(on.content[0].text)[0]).toBe("garage");
-		await f.commands.get("autolearn").handler("status", f.ctx);
-		expect(f.notes.at(-1)).toMatch(/embedding: 연결됨 \(http:\/\/127\.0\.0\.1:\d+ · test\/embed-1 768차원 · \d+ms\)/);
+		const out = await f.tools.get("lesson_search").execute("1", { query: "car" });
+		expect(firstLine(out.content[0].text)).toContain("백그라운드에서 만드는 중");
 	} finally {
-		s.stop();
+		stale = true;
+		gate.resolve();
+		await pendingBuild(dir);
 	}
+	expect(s.docCalls).toHaveLength(1);
+	expect(s.docTitles).toHaveLength(INLINE_MAX);
+	expect(fs.existsSync(`${cacheBase(dir)}.build.lock`)).toBe(false);
+	const next = fakeEmbedding();
+	const reloaded = fakePi(false, () => next.api);
+	await reloaded.emit("session_start");
+	const out = await reloaded.tools.get("lesson_search").execute("2", { query: "car" });
+	expect(firstLine(out.content[0].text)).toContain("의미 검색");
+	expect(next.docTitles).toEqual(["item 16", "item 17", "item 18"]);
+});
+
+test("wiring: only status probes the provider; other commands display cached status", async () => {
+	seed();
+	configure();
+	const s = fakeEmbedding();
+	const f = fakePi(false, () => s.api);
+	await f.emit("session_start");
+	const handler = f.commands.get("autolearn").handler;
+	await handler("min 3", f.ctx);
+	await handler("auto off", f.ctx);
+	expect(s.probes()).toBe(0);
+	expect(f.notes.at(-1)).toContain("embedding: 연결됨 (test/embed-1)");
+	await handler("status", f.ctx);
+	expect(s.probes()).toBe(1);
 });
 
 test("wiring: a subagent child process never gets documents embedded for it", async () => {
 	seed();
 	configure();
-	const s = fakeServer();
-	try {
-		useServer(s.url);
-		process.env.PI_SUBAGENT_CHILD = "1";
-		const child = fakePi(false);
-		await child.emit("session_start");
-		const out = await child.tools.get("lesson_search").execute("1", { query: "vehicle" });
-		expect(firstLine(out.content[0].text)).toContain("캐시에 없음");
-		expect(s.docTitles).toEqual([]);
-		delete process.env.PI_SUBAGENT_CHILD;
-	} finally {
-		s.stop();
-	}
+	const s = fakeEmbedding();
+	process.env.PI_SUBAGENT_CHILD = "1";
+	const child = fakePi(false, () => s.api);
+	await child.emit("session_start");
+	const out = await child.tools.get("lesson_search").execute("1", { query: "vehicle" });
+	expect(firstLine(out.content[0].text)).toContain("캐시에 없음");
+	expect(s.docTitles).toEqual([]);
+	delete process.env.PI_SUBAGENT_CHILD;
 });
 
-test("wiring: two extensions in one process ask the embedding question once, after the vault is settled", async () => {
-	seed();
-	configure();
-	const asked: string[] = [];
-	const ui = { select: async (title: string) => (asked.push(title), "이번 세션은 건너뛰기") };
-	const a = fakePi(true, ui);
-	const b = fakePi(true, ui);
-	await Promise.all([a.emit("session_start"), b.emit("session_start")]);
-	for (let i = 0; i < 40 && !asked.length; i++) await Bun.sleep(25);
-	await Bun.sleep(100);
-	expect(asked).toHaveLength(1);
-	expect(asked[0]).toContain("임베딩 서버");
-	// With no vault chosen, the vault question comes first and the embedding question after it is answered.
-	resetEmbeddingState();
-	fs.writeFileSync(path.join(agentDir, "autolearn.json"), JSON.stringify({ vaults: { vault }, host: "laptop", autoTidy: false }));
-	const order: string[] = [];
-	const ui2 = { select: async (title: string) => (order.push(title.includes("vault") ? "vault" : "embedding"), title.includes("vault") ? "vault" : "이번 세션은 건너뛰기") };
-	const c = fakePi(true, ui2);
-	await c.emit("session_start");
-	for (let i = 0; i < 40 && order.length < 2; i++) await Bun.sleep(25);
-	expect(order).toEqual(["vault", "embedding"]);
-});
 
 // ---------------------------------------------------------------- time budget and errors
 
 const MARGIN_MS = 500;
 
-test("budget: a slow document embedding does not stretch a search past timeoutMs; the background build finishes it", async () => {
-	seed(); // 4 lessons: embedded inline when the server is quick
-	const s = fakeServer({ docDelayMs: 1500 });
-	try {
-		useServer(s.url, { timeoutMs: 600 });
-		const t0 = Date.now();
-		const first = await searchLessonsSemantic(dir, { query: "vehicle again" });
-		expect(Date.now() - t0).toBeLessThan(600 + MARGIN_MS);
-		expect(firstLine(first)).toContain("단어 검색");
-		expect(firstLine(first)).toContain("시간 예산 안에 만들지 못함, 백그라운드에서 만드는 중");
-		// Neither queries nor documents were put on hold: the cut-off was the search's own budget.
-		expect(embeddingStatus()).toMatchObject({ state: "ok", retryAt: undefined, docRetryAt: undefined });
-		await pendingBuild(dir);
-		expect(s.docTitles.length).toBeGreaterThanOrEqual(4);
-		const second = await searchLessonsSemantic(dir, { query: "vehicle again" });
-		expect(firstLine(second)).toContain("의미 검색");
-	} finally {
-		s.stop();
-	}
-});
 
-test("budget: a slow query answers by word search within timeoutMs and pauses the server", async () => {
+
+test("budget: a failed inline embedding uses the remaining budget and hands off to a background batch", async () => {
 	seed();
-	const s = fakeServer({ queryDelayMs: 2000 });
-	try {
-		useServer(s.url, { timeoutMs: 500 });
-		const t0 = Date.now();
-		const out = await searchLessonsSemantic(dir, { query: "codesign" });
-		expect(Date.now() - t0).toBeLessThan(500 + MARGIN_MS);
-		expect(firstLine(out)).toContain("단어 검색");
-		expect(firstLine(out)).toContain("5분 뒤 다시 시도");
-	} finally {
-		s.stop();
-	}
+	const s = fakeEmbedding({ timeoutMs: 600 });
+	const docs = s.api.embedDocuments;
+	const deadlines: number[] = [];
+	s.api.embedDocuments = async (items, opts) => {
+		if (opts?.deadlineMs !== undefined) {
+			deadlines.push(opts.deadlineMs);
+			return undefined;
+		}
+		return docs(items, opts);
+	};
+	const out = await search(s.api, { query: "vehicle" });
+	expect(firstLine(out)).toContain("시간 예산 안에 만들지 못함, 백그라운드에서 만드는 중");
+	expect(s.queryCalls).toEqual([{ deadlineMs: 600 }]);
+	expect(deadlines).toHaveLength(1);
+	expect(deadlines[0]).toBeGreaterThanOrEqual(250);
+	expect(deadlines[0]).toBeLessThanOrEqual(600);
+	await pendingBuild(dir);
+	expect(s.docCalls).toEqual([{ timeoutMs: 30_000, batch: 16 }]);
+	expect(firstLine(await search(s.api, { query: "vehicle" }))).toContain("의미 검색");
 });
 
 test("errors: a failure inside the semantic part answers by word search and names the error", async () => {
 	if (process.getuid?.() === 0) return; // permissions do not stop root
 	seed();
-	const s = fakeServer();
+	const s = fakeEmbedding();
 	const cacheDir = path.dirname(cacheBase(dir));
 	try {
-		useServer(s.url);
-		await searchLessonsSemantic(dir, { query: "vehicle" }); // writes the cache
+		await search(s.api, { query: "vehicle" }); // writes the cache
 		const file = `${cacheBase(dir)}.json`;
 		const c = JSON.parse(fs.readFileSync(file, "utf8"));
 		fs.writeFileSync(file, JSON.stringify({ ...c, model: "older/model" })); // a cache for another model is deleted on read
 		fs.chmodSync(cacheDir, 0o555); // ... which now fails
-		const out = await searchLessonsSemantic(dir, { query: "codesign" });
+		const out = await search(s.api, { query: "codesign" });
 		expect(firstLine(out)).toContain("단어 검색 (이유: 의미 검색 오류:");
 		expect(titles(out)).toContain("signing");
 	} finally {
 		fs.chmodSync(cacheDir, 0o755);
-		s.stop();
 	}
 });
 
-test("wiring: only /autolearn status looks at the embedding server; other commands show the cached state", async () => {
-	seed();
-	configure();
-	const s = fakeServer();
-	try {
-		useServer(s.url);
-		const f = fakePi(false);
-		await f.emit("session_start");
-		const handler = f.commands.get("autolearn").handler;
-		const healthCalls = () => s.log.filter((l) => l.path === "/health").length;
-		await handler("min 3", f.ctx);
-		await handler("auto off", f.ctx);
-		expect(healthCalls()).toBe(0);
-		expect(f.notes.at(-1)).toContain("embedding: ");
-		await handler("status", f.ctx);
-		expect(healthCalls()).toBe(1);
-		expect(f.notes.at(-1)).toMatch(/embedding: 연결됨/);
-	} finally {
-		s.stop();
-	}
-});
 
 test("semantic: topic null-like texts mean no topic on the semantic path, the word path and the empty-query listing", async () => {
 	seed();
-	const s = fakeServer();
+	const s = fakeEmbedding();
 	const noTopic = ["null", "", "  ", "NULL", "undefined", "None"];
-	try {
-		useServer(s.url);
-		const q = "vehicle again";
-		const all = await searchLessonsSemantic(dir, { query: q });
-		expect(titles(all)).toHaveLength(4);
-		for (const topic of noTopic) expect(await searchLessonsSemantic(dir, { query: q, topic })).toBe(all);
-		for (const limit of ["null", "undefined"]) expect(await searchLessonsSemantic(dir, { query: q, limit })).toBe(all);
-		expect(titles(await searchLessonsSemantic(dir, { query: q, topic: "ios" })).sort()).toEqual(["signing", "simulator"]);
-		const list = await searchLessonsSemantic(dir, { query: "" });
-		for (const topic of noTopic) expect(await searchLessonsSemantic(dir, { query: "", topic })).toBe(list);
-		expect(await searchLessonsSemantic(dir, { query: "", topic: "ios" })).toContain("ios (2)");
-	} finally {
-		s.stop();
-	}
+	const q = "vehicle again";
+	const all = await search(s.api, { query: q });
+	expect(titles(all)).toHaveLength(4);
+	for (const topic of noTopic) expect(await search(s.api, { query: q, topic })).toBe(all);
+	for (const limit of ["null", "undefined"]) expect(await search(s.api, { query: q, limit })).toBe(all);
+	expect(titles(await search(s.api, { query: q, topic: "ios" })).sort()).toEqual(["signing", "simulator"]);
+	const list = await search(s.api, { query: "" });
+	for (const topic of noTopic) expect(await search(s.api, { query: "", topic })).toBe(list);
+	expect(await search(s.api, { query: "", topic: "ios" })).toContain("ios (2)");
 	// word search (server off)
-	fs.writeFileSync(path.join(agentDir, "embedding.json"), JSON.stringify({ mode: "off" }));
-	resetEmbeddingState();
-	const lexical = await searchLessonsSemantic(dir, { query: "codesign" });
+	s.settings.mode = "off";
+	const lexical = await search(s.api, { query: "codesign" });
 	expect(titles(lexical)).toEqual(["signing"]);
-	for (const topic of noTopic) expect(await searchLessonsSemantic(dir, { query: "codesign", topic })).toBe(lexical);
-	expect(titles(await searchLessonsSemantic(dir, { query: "codesign", topic: "tools" }))).toEqual([]);
+	for (const topic of noTopic) expect(await search(s.api, { query: "codesign", topic })).toBe(lexical);
+	expect(titles(await search(s.api, { query: "codesign", topic: "tools" }))).toEqual([]);
 });
 
 // ---------------------------------------------------------------- default limit 5 and the lesson-search probe
@@ -583,71 +584,60 @@ const withLimitEnv = async (value: string | undefined, fn: () => Promise<void>) 
 
 test("semantic: the default is 5 results, PI_CTX_LESSON_LIMIT=0 restores 8, an explicit limit still wins", async () => {
 	manyCars();
-	const s = fakeServer();
-	try {
-		useServer(s.url);
-		await searchLessonsSemantic(dir, { query: "vehicle" });
-		await pendingBuild(dir);
-		await withLimitEnv(undefined, async () => {
-			const out = await searchLessonsSemantic(dir, { query: "vehicle" });
-			expect(titles(out)).toHaveLength(5);
-			expect(firstLine(out)).toBe("검색 방식: 의미 검색 (test/embed-1) · 교훈 12개 중 5개 표시");
-			expect(titles(await searchLessonsSemantic(dir, { query: "vehicle", limit: 3 }))).toHaveLength(3);
-			expect(titles(await searchLessonsSemantic(dir, { query: "vehicle", limit: 8 }))).toHaveLength(8);
-		});
-		await withLimitEnv("0", async () => {
-			expect(titles(await searchLessonsSemantic(dir, { query: "vehicle" }))).toHaveLength(8);
-			expect(titles(await searchLessonsSemantic(dir, { query: "vehicle", limit: 2 }))).toHaveLength(2);
-		});
-	} finally {
-		s.stop();
-	}
+	const s = fakeEmbedding();
+	await search(s.api, { query: "vehicle" });
+	await pendingBuild(dir);
+	await withLimitEnv(undefined, async () => {
+		const out = await search(s.api, { query: "vehicle" });
+		expect(titles(out)).toHaveLength(5);
+		expect(firstLine(out)).toBe("검색 방식: 의미 검색 (test/embed-1) · 교훈 12개 중 5개 표시");
+		expect(titles(await search(s.api, { query: "vehicle", limit: 3 }))).toHaveLength(3);
+		expect(titles(await search(s.api, { query: "vehicle", limit: 8 }))).toHaveLength(8);
+	});
+	await withLimitEnv("0", async () => {
+		expect(titles(await search(s.api, { query: "vehicle" }))).toHaveLength(8);
+		expect(titles(await search(s.api, { query: "vehicle", limit: 2 }))).toHaveLength(2);
+	});
 });
 
 test("wiring: every lesson_search call appends a lesson-search probe; oldDefaultChars only without a limit", async () => {
 	manyCars();
 	configure();
-	const s = fakeServer();
-	try {
-		useServer(s.url);
-		const f = fakePi(false);
-		await f.emit("session_start");
-		const tool = f.tools.get("lesson_search");
-		await tool.execute("warm", { query: "vehicle" }); // starts the vector fill
-		await pendingBuild(dir);
-		await withLimitEnv(undefined, async () => {
-			f.entries.length = 0;
-			const a = await tool.execute("c1", { query: "vehicle" });
-			const textA = a.content[0].text as string;
-			expect(titles(textA)).toHaveLength(5);
-			const old = await searchLessonsSemantic(dir, { query: "vehicle", limit: 8 });
-			expect(f.entries).toHaveLength(1);
-			expect(f.entries[0].customType).toBe("ctx-probe");
-			expect(f.entries[0].data).toEqual({
-				v: 1, item: "lesson-search", toolCallId: "c1", requestedLimit: null, returned: 5, returnedChars: textA.length, oldDefaultChars: old.length,
-			});
-			expect(old.length).toBeGreaterThan(textA.length);
-			// a null-like limit is not given
-			await tool.execute("c2", { query: "vehicle", limit: "null" });
-			expect(f.entries[1].data).toMatchObject({ toolCallId: "c2", requestedLimit: null, returned: 5, oldDefaultChars: old.length });
-			// an explicit limit: no old-default size
-			const b = await tool.execute("c3", { query: "vehicle", limit: 3 });
-			expect(f.entries[2].data).toEqual({
-				v: 1, item: "lesson-search", toolCallId: "c3", requestedLimit: 3, returned: 3, returnedChars: (b.content[0].text as string).length, oldDefaultChars: null,
-			});
-			// word search (server off) is probed the same way
-			fs.writeFileSync(path.join(agentDir, "embedding.json"), JSON.stringify({ mode: "off" }));
-			resetEmbeddingState();
-			const w = await tool.execute("c4", { query: "automobile" });
-			expect(f.entries[3].data).toMatchObject({ toolCallId: "c4", requestedLimit: null, returned: 5, returnedChars: (w.content[0].text as string).length });
-			expect(f.entries[3].data.oldDefaultChars).toBeGreaterThan(f.entries[3].data.returnedChars);
+	const s = fakeEmbedding();
+	const f = fakePi(false, () => s.api);
+	await f.emit("session_start");
+	const tool = f.tools.get("lesson_search");
+	await tool.execute("warm", { query: "vehicle" }); // starts the vector fill
+	await pendingBuild(dir);
+	await withLimitEnv(undefined, async () => {
+		f.entries.length = 0;
+		const a = await tool.execute("c1", { query: "vehicle" });
+		const textA = a.content[0].text as string;
+		expect(titles(textA)).toHaveLength(5);
+		const old = await search(s.api, { query: "vehicle", limit: 8 });
+		expect(f.entries).toHaveLength(1);
+		expect(f.entries[0].customType).toBe("ctx-probe");
+		expect(f.entries[0].data).toEqual({
+			v: 1, item: "lesson-search", toolCallId: "c1", requestedLimit: null, returned: 5, returnedChars: textA.length, oldDefaultChars: old.length,
 		});
-		await withLimitEnv("0", async () => {
-			f.entries.length = 0;
-			const c = await tool.execute("c5", { query: "automobile" });
-			expect(f.entries[0].data).toMatchObject({ returned: 8, returnedChars: (c.content[0].text as string).length, oldDefaultChars: (c.content[0].text as string).length });
+		expect(old.length).toBeGreaterThan(textA.length);
+		// a null-like limit is not given
+		await tool.execute("c2", { query: "vehicle", limit: "null" });
+		expect(f.entries[1].data).toMatchObject({ toolCallId: "c2", requestedLimit: null, returned: 5, oldDefaultChars: old.length });
+		// an explicit limit: no old-default size
+		const b = await tool.execute("c3", { query: "vehicle", limit: 3 });
+		expect(f.entries[2].data).toEqual({
+			v: 1, item: "lesson-search", toolCallId: "c3", requestedLimit: 3, returned: 3, returnedChars: (b.content[0].text as string).length, oldDefaultChars: null,
 		});
-	} finally {
-		s.stop();
-	}
+		// word search (server off) is probed the same way
+		s.settings.mode = "off";
+		const w = await tool.execute("c4", { query: "automobile" });
+		expect(f.entries[3].data).toMatchObject({ toolCallId: "c4", requestedLimit: null, returned: 5, returnedChars: (w.content[0].text as string).length });
+		expect(f.entries[3].data.oldDefaultChars).toBeGreaterThan(f.entries[3].data.returnedChars);
+	});
+	await withLimitEnv("0", async () => {
+		f.entries.length = 0;
+		const c = await tool.execute("c5", { query: "automobile" });
+		expect(f.entries[0].data).toMatchObject({ returned: 8, returnedChars: (c.content[0].text as string).length, oldDefaultChars: (c.content[0].text as string).length });
+	});
 });

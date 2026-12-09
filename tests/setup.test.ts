@@ -54,7 +54,7 @@ const type = (text: string): Answer => text;
 function harness(answers: Answer[], extra: Partial<SetupEnv> = {}) {
 	const asked: { kind: string; title: string; options?: string[] }[] = [];
 	const notes: string[] = [];
-	const calls = { changed: 0, schedule: 0, embedding: 0 };
+	const calls = { changed: 0, schedule: 0 };
 	const next = (kind: string, title: string, options?: string[]) => {
 		asked.push({ kind, title, options });
 		if (!answers.length) throw new Error(`unexpected ${kind}: ${title}`);
@@ -74,7 +74,6 @@ function harness(answers: Answer[], extra: Partial<SetupEnv> = {}) {
 		defaultTopic: () => projectTopic(PROJECT, {}),
 		changed: () => void calls.changed++,
 		schedule: async () => void calls.schedule++,
-		embedding: async () => (calls.embedding++, "back"),
 		...extra,
 	};
 	return { run: () => autolearnSetup(ui, env), asked, notes, calls, left: () => answers.length };
@@ -102,7 +101,6 @@ test("menu: lists every setting with its current value; close and cancel leave",
 		"defaultVault: work-docs",
 		"이 프로젝트의 주제: proj-x",
 		"예약 정리: 열기",
-		expect.stringMatching(/^임베딩 검색: /),
 		"닫기",
 	] as any);
 	const cancelled = harness([undefined]);
@@ -334,12 +332,14 @@ test("project topic: lower-cased and checked like /autolearn topic; reset remove
 	expect(menu(h, 3).options![12]).toBe("이 프로젝트의 주제: project-proj (기본)");
 });
 
-test("schedule and embedding items open their screens and return to the menu; cancel in an item leaves; back keeps the menu", async () => {
+test("schedule opens its screen; embedding setup is only help text; cancel leaves and back keeps the menu", async () => {
 	write({});
-	const h = harness([pick("예약 정리"), pick("임베딩 검색"), "닫기"]);
+	const h = harness([pick("예약 정리"), "닫기"]);
 	await h.run();
-	expect(h.calls).toMatchObject({ schedule: 1, embedding: 1 });
-	expect(h.asked.filter((a) => a.title.startsWith("autolearn 설정"))).toHaveLength(3);
+	expect(h.calls).toMatchObject({ schedule: 1, changed: 0 });
+	expect(h.asked.filter((a) => a.title.startsWith("autolearn 설정"))).toHaveLength(2);
+	expect(menu(h).title.split("\n").at(-1)).toBe("임베딩 검색은 /embedding setup에서 설정하세요.");
+	expect(menu(h).options!.some((label) => label.includes("임베딩"))).toBe(false);
 	const c = harness([pick("enabled"), undefined]); // dialog dismissed inside an item
 	await c.run();
 	expect(c.left()).toBe(0);

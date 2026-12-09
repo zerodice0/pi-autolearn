@@ -5,13 +5,6 @@
  */
 import * as fs from "node:fs";
 import {
-	type EmbeddingUI,
-	embeddingSettings,
-	embeddingStatusLine,
-	loadEmbeddingConfig,
-	probeEmbedding,
-} from "./embedding.ts";
-import {
 	type Config,
 	FOLDER_RE,
 	type Raw,
@@ -29,7 +22,11 @@ import {
 } from "./lessons.ts";
 import { HOST_RE } from "./schedule.ts";
 
-export interface SetupUI extends EmbeddingUI {}
+export interface SetupUI {
+	select(title: string, options: string[]): Promise<string | undefined>;
+	input(title: string, placeholder?: string): Promise<string | undefined>;
+	notify?(message: string, level?: "info" | "warning" | "error"): void;
+}
 
 export interface SetupEnv {
 	/** `autolearn.json`. */
@@ -46,8 +43,6 @@ export interface SetupEnv {
 	changed(): void;
 	/** Open the scheduled tidy wizard. */
 	schedule(): Promise<void>;
-	/** The embedding screen; the shared one unless a test replaces it. */
-	embedding?(ui: EmbeddingUI): Promise<"back" | "cancel">;
 }
 
 /** `back` returns to the menu; `cancel` (dialog dismissed) leaves the setup. */
@@ -451,7 +446,6 @@ export async function autolearnSetup(ui: SetupUI, env: SetupEnv): Promise<void> 
 				: typeof stored === "string"
 					? stored
 					: `기본 vault 따름 (${defaultVaultOf(cfg) ?? "없음"})`;
-		const embed = loadEmbeddingConfig();
 		const items: [string, () => Promise<Result>][] = [
 			[`enabled: ${onOff(cfg.enabled)}`, () => boolItem("enabled", "enabled (교훈 기능)", cfg.enabled)],
 			[`autoContinue: ${onOff(cfg.autoContinue)}`, () => boolItem("autoContinue", "autoContinue (긴 실행이 끝나면 캡처 턴)", cfg.autoContinue)],
@@ -508,12 +502,8 @@ export async function autolearnSetup(ui: SetupUI, env: SetupEnv): Promise<void> 
 					),
 			],
 			["예약 정리: 열기", async () => (await env.schedule(), "back")],
-			[`임베딩 검색: ${embed.invalid ? "설정 파일 오류" : `${embed.config.mode === "on" ? "켜짐" : "꺼짐"} · ${embeddingStatusLine()}`}`, async () => {
-				await probeEmbedding(); // the screen shows the live status
-				return (env.embedding ?? embeddingSettings)(ui);
-			}],
 		];
-		const pick = await ui.select(`autolearn 설정${note ? ` — ${note}` : ""}`, [...items.map(([l]) => l), CLOSE]);
+		const pick = await ui.select(`autolearn 설정${note ? ` — ${note}` : ""}\n임베딩 검색은 /embedding setup에서 설정하세요.`, [...items.map(([l]) => l), CLOSE]);
 		note = "";
 		if (pick === undefined || pick === CLOSE) return;
 		const item = items[items.findIndex(([l]) => l === pick)];
