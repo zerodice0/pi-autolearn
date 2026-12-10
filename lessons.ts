@@ -1493,7 +1493,7 @@ type Ref = { topic: string; title: string };
 export type Finding =
 	| { kind: "big"; topic: string; bytes: number; count: number }
 	/** `rev` changes when either lesson changes, so a reviewed pair is checked again after an edit. */
-	| { kind: "similar"; a: Ref; b: Ref; score: number; rev: string }
+	| { kind: "similar"; a: Ref; b: Ref; score: number; rev: string; meaning?: number }
 	| { kind: "small"; topic: string; count: number; newest: string };
 
 const refKey = (r: Ref) => `${r.topic}›${r.title}`;
@@ -1514,10 +1514,58 @@ const daysBetween = (from: string, now: Date) => (now.getTime() - new Date(`${fr
  * lessons (likely duplicates or old versions), and small cross-project topics that stopped growing.
  */
 export interface AuditOptions {
-	/** Similar pairs to report, most similar first (default 12). */
+	/** Similar pairs to report that are not in `reviewed` (default 12). */
 	maxPairs?: number;
 	/** Word score that alone makes a pair similar (default SIMILAR_SCORE). */
 	score?: number;
+	/**
+	 * One embedding vector per lesson, in the order of `notes` and their lessons. With them, a pair is
+	 * also similar when each lesson is the other's closest one and their cosine reaches MEANING_PAIR_COS.
+	 */
+	vectors?: ArrayLike<number>[];
+	/**
+	 * Keys (`findingKey`) of findings already reviewed. Similar pairs among them are still returned, so a
+	 * tidy claim keeps them reviewed, but they do not count toward `maxPairs`.
+	 */
+	reviewed?: ReadonlySet<string>;
+	/** `closestPairs(vectors)` computed once by a caller that audits the same lessons several times; replaces `vectors`. */
+	meaningPairs?: { i: number; j: number; cos: number }[];
+}
+
+/**
+ * Cosine at which two lessons that are each other's closest lesson count as similar. Measured on two
+ * vaults (1,041 and 624 lessons): related lessons of one topic often reach 0.86-0.9, lessons merged away
+ * by hand were 0.82-0.99 from their partner, and the closest partner by cosine was the merged one for
+ * 43 of 47. At 0.88 with the closest-pair condition about 35 pairs per vault were found, including
+ * same-rule pairs that share few words, and none of the pairs a tidy had flagged by words and kept.
+ */
+export const MEANING_PAIR_COS = 0.88;
+
+/** Pairs (i < j) whose lessons are each other's closest by cosine, at or above `min`. */
+export function closestPairs(vectors: ArrayLike<number>[], min = MEANING_PAIR_COS): { i: number; j: number; cos: number }[] {
+	const unit = vectors.map((v) => {
+		let s = 0;
+		for (let k = 0; k < v.length; k++) s += v[k] * v[k];
+		const n = Math.sqrt(s) || 1;
+		return Float32Array.from(v, (x) => x / n);
+	});
+	const best = unit.map(() => ({ j: -1, cos: -Infinity }));
+	for (let i = 0; i < unit.length; i++)
+		for (let j = i + 1; j < unit.length; j++) {
+			const a = unit[i];
+			const b = unit[j];
+			const len = Math.min(a.length, b.length);
+			let dot = 0;
+			for (let k = 0; k < len; k++) dot += a[k] * b[k];
+			if (dot > best[i].cos) best[i] = { j, cos: dot };
+			if (dot > best[j].cos) best[j] = { j: i, cos: dot };
+		}
+	const out: { i: number; j: number; cos: number }[] = [];
+	for (let i = 0; i < unit.length; i++) {
+		const { j, cos } = best[i];
+		if (j > i && best[j].j === i && cos >= min) out.push({ i, j, cos });
+	}
+	return out;
 }
 
 export function auditLessons(notes: Note[], now = new Date(), opts: AuditOptions = {}): Finding[] {
@@ -1528,15 +1576,42 @@ export function auditLessons(notes: Note[], now = new Date(), opts: AuditOptions
 	}
 	const all = notes.flatMap((n) => n.lessons.map((lesson) => ({ topic: n.topic, lesson })));
 	const model = new SimilarityModel(all.map((x) => x.lesson));
-	const pairs: { i: number; j: number; score: number }[] = [];
+	const byWords: { i: number; j: number; score: number }[] = [];
 	for (let i = 0; i < all.length; i++)
 		for (let j = i + 1; j < all.length; j++) {
 			const score = model.similar(i, j, opts.score);
-			if (score !== undefined) pairs.push({ i, j, score });
+			if (score !== undefined) byWords.push({ i, j, score });
 		}
-	for (const { i, j, score } of pairs.sort((p, q) => q.score - p.score).slice(0, opts.maxPairs ?? TIDY_MAX_PAIRS)) {
+	const byMeaning = opts.meaningPairs ?? (opts.vectors?.length === all.length ? closestPairs(opts.vectors) : []);
+	const meaning = new Map(byMeaning.map((p) => [`${p.i},${p.j}`, p.cos]));
+	const finding = (i: number, j: number): Finding => {
 		const [a, b] = [all[i], all[j]];
-		out.push({ kind: "similar", a: { topic: a.topic, title: a.lesson.title }, b: { topic: b.topic, title: b.lesson.title }, score, rev: pairRev(a, b) });
+		const cos = meaning.get(`${i},${j}`);
+		return {
+			kind: "similar",
+			a: { topic: a.topic, title: a.lesson.title },
+			b: { topic: b.topic, title: b.lesson.title },
+			score: model.score(i, j),
+			rev: pairRev(a, b),
+			...(cos === undefined ? {} : { meaning: cos }),
+		};
+	};
+	// Pairs found both ways first, then pairs found one way, alternating so neither crowds out the other.
+	const wordKeys = new Set(byWords.map((p) => `${p.i},${p.j}`));
+	const both = byWords.filter((p) => meaning.has(`${p.i},${p.j}`));
+	const wordsOnly = byWords.filter((p) => !meaning.has(`${p.i},${p.j}`)).sort((p, q) => q.score - p.score);
+	const meaningOnly = byMeaning.filter((p) => !wordKeys.has(`${p.i},${p.j}`)).sort((p, q) => q.cos - p.cos);
+	const ordered = both.sort((p, q) => q.score - p.score).map((p) => finding(p.i, p.j));
+	for (let k = 0; k < Math.max(wordsOnly.length, meaningOnly.length); k++)
+		for (const p of [wordsOnly[k], meaningOnly[k]]) if (p) ordered.push(finding(p.i, p.j));
+	let fresh = 0;
+	const max = opts.maxPairs ?? TIDY_MAX_PAIRS;
+	for (const f of ordered) {
+		if (opts.reviewed?.has(findingKey(f))) out.push(f);
+		else if (fresh < max) {
+			out.push(f);
+			fresh++;
+		}
 	}
 	for (const n of notes) {
 		if (isProjectTopic(n.topic) || n.lessons.length > TIDY_SMALL_COUNT) continue;
@@ -1549,7 +1624,7 @@ export function auditLessons(notes: Note[], now = new Date(), opts: AuditOptions
 export function findingLine(f: Finding): string {
 	if (f.kind === "big") return `- big: \`${f.topic}\` is ${Math.round(f.bytes / 1024)}KB with ${f.count} lessons (limit ${NOTE_WARN_BYTES / 1024}KB)`;
 	if (f.kind === "small") return `- small: \`${f.topic}\` has ${f.count} lesson(s), last recorded ${f.newest || "unknown"}`;
-	return `- similar (${f.score.toFixed(2)}): \`${f.a.topic}\` › ${f.a.title}  ⇄  \`${f.b.topic}\` › ${f.b.title}`;
+	return `- similar (${f.score.toFixed(2)}${f.meaning === undefined ? "" : `, meaning ${f.meaning.toFixed(2)}`}): \`${f.a.topic}\` › ${f.a.title}  ⇄  \`${f.b.topic}\` › ${f.b.title}`;
 }
 
 export interface TidyState {
@@ -1590,14 +1665,37 @@ export function tidyDue(state: TidyState | undefined, now = new Date()): boolean
 }
 
 /**
- * Record that a tidy run starts now, before it runs, so other sessions and hosts skip this interval.
- * `findings` are the current findings; they count as reviewed from now on.
+ * Reviewed similar-pair keys whose two lessons still exist unchanged. A run that does not find such a
+ * pair (it ran without embedding vectors, or with a smaller limit) keeps it reviewed this way, so the
+ * pair does not come back as new when a later run finds it again.
  */
-export async function claimTidy(dirs: Dirs, host: string, findings: Finding[], now = new Date()): Promise<void> {
+export function stillReviewed(notes: Note[], reviewed: readonly string[]): string[] {
+	const lessons = new Map<string, { topic: string; lesson: Lesson }>();
+	for (const n of notes) for (const l of n.lessons) lessons.set(refKey({ topic: n.topic, title: l.title }), { topic: n.topic, lesson: l });
+	return reviewed.filter((key) => {
+		const m = /^similar:(.*)#([0-9a-f]+)$/s.exec(key);
+		if (!m) return false;
+		const [, refs, rev] = m;
+		// A title may contain `|`: try every split where both sides name a current lesson.
+		for (let k = refs.indexOf("|"); k >= 0; k = refs.indexOf("|", k + 1)) {
+			const a = lessons.get(refs.slice(0, k));
+			const b = lessons.get(refs.slice(k + 1));
+			if (a && b && pairRev(a, b) === rev) return true;
+		}
+		return false;
+	});
+}
+
+/**
+ * Record that a tidy run starts now, before it runs, so other sessions and hosts skip this interval.
+ * `findings` are the current findings; they count as reviewed from now on, together with `keep`
+ * (from `stillReviewed`).
+ */
+export async function claimTidy(dirs: Dirs, host: string, findings: Finding[], now = new Date(), keep: readonly string[] = []): Promise<void> {
 	await updateTidyFile(dirs, (raw) => {
 		raw.last = now.toISOString();
 		raw.host = host;
-		raw.reviewed = findings.map(findingKey).sort();
+		raw.reviewed = [...new Set([...findings.map(findingKey), ...keep])].sort();
 	});
 }
 

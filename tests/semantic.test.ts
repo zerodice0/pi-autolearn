@@ -9,8 +9,8 @@ import {
 	EMBEDDING_CONNECT, EMBEDDING_MISSING, type EmbeddingApi, type EmbeddingConnect,
 	type EmbeddingInfo, type EmbeddingSettings, type EmbeddingStatus, type EmbedOptions,
 } from "../embedding-link.ts";
-import { serializeNote, searchLessons, type Note } from "../lessons.ts";
-import { cacheBase, INLINE_MAX, pendingBuild, searchLessonsSemantic, writeVectors } from "../semantic.ts";
+import { readNotes, serializeNote, searchLessons, type Note } from "../lessons.ts";
+import { cacheBase, cachedTidyVectors, INLINE_MAX, pendingBuild, searchLessonsSemantic, tidyVectors, writeVectors } from "../semantic.ts";
 
 const repo = path.resolve(import.meta.dir, "..");
 let suiteDir: string;
@@ -637,4 +637,56 @@ test("wiring: every lesson_search call appends a lesson-search probe; oldDefault
 		const c = await tool.execute("c5", { query: "automobile" });
 		expect(f.entries[0].data).toMatchObject({ returned: 8, returnedChars: (c.content[0].text as string).length, oldDefaultChars: (c.content[0].text as string).length });
 	});
+});
+
+test("tidy: a scheduled run embeds missing lessons and saves them; a session uses the cache or starts the build", async () => {
+	seed();
+	const fake = fakeEmbedding();
+	const notes = readNotes(dir);
+	// A session does not wait: the missing lessons start the background build and the tidy uses words.
+	const quick = await tidyVectors(dir, notes, { embedding: () => fake.api, wait: false });
+	expect("reason" in quick && quick.reason).toBe("교훈 4개의 벡터가 아직 없음");
+	await pendingBuild(dir);
+	expect(fake.docTitles).toHaveLength(4);
+	// Now everything is cached: no document is embedded again, the order follows the notes.
+	const cached = await tidyVectors(dir, notes, { embedding: () => fake.api, wait: false });
+	expect(fake.docTitles).toHaveLength(4);
+	if (!("vectors" in cached)) throw new Error(cached.reason);
+	expect(cached.vectors.map((v) => Array.from(v))).toEqual(notes.flatMap((n) => n.lessons.map((l) => Array.from(encode(`${l.title} ${n.topic}\n${l.body}`)))));
+	expect(cachedTidyVectors(dir, notes, fake.info)?.length).toBe(4);
+	expect(cachedTidyVectors(dir, notes, undefined)).toBeUndefined();
+	// A scheduled run embeds a new lesson right away and saves it.
+	writeNote("misc", [lesson("brand new", "the car will break")]);
+	const more = readNotes(dir);
+	expect(cachedTidyVectors(dir, more, fake.info)).toBeUndefined();
+	const waited = await tidyVectors(dir, more, { embedding: () => fake.api, wait: true });
+	expect("vectors" in waited && waited.vectors.length).toBe(5);
+	expect(fake.docTitles.slice(4)).toEqual(["brand new"]);
+	expect(cachedTidyVectors(dir, more, fake.info)?.length).toBe(5);
+});
+
+test("tidy: without a provider, or with the server off, the tidy says why and uses words", async () => {
+	seed();
+	const notes = readNotes(dir);
+	expect(await tidyVectors(dir, notes, { embedding: () => undefined, wait: true })).toEqual({ reason: EMBEDDING_MISSING });
+	const off = fakeEmbedding({ mode: "off" });
+	const r = await tidyVectors(dir, notes, { embedding: () => off.api, wait: true });
+	expect("reason" in r).toBe(true);
+	expect(off.docTitles).toEqual([]);
+});
+
+test("tidy: a subagent child uses cached vectors only and never embeds or writes the cache", async () => {
+	seed();
+	const fake = fakeEmbedding();
+	fake.status.info = fake.info;
+	const notes = readNotes(dir);
+	expect(await tidyVectors(dir, notes, { embedding: () => fake.api, wait: true, child: true })).toEqual({ reason: "하위 에이전트는 캐시에 있는 벡터만 씀" });
+	expect(fake.docTitles).toEqual([]);
+	expect(fake.queryCalls).toEqual([]);
+	expect(fs.existsSync(`${cacheBase(dir)}.json`)).toBe(false);
+	await tidyVectors(dir, notes, { embedding: () => fake.api, wait: true });
+	const before = fs.readFileSync(`${cacheBase(dir)}.json`, "utf8");
+	const r = await tidyVectors(dir, notes, { embedding: () => fake.api, wait: true, child: true });
+	expect("vectors" in r && r.vectors.length).toBe(4);
+	expect(fs.readFileSync(`${cacheBase(dir)}.json`, "utf8")).toBe(before);
 });

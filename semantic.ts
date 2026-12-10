@@ -211,6 +211,72 @@ function startBuild(dir: string, first: EmbeddingInfo, getEmbedding: () => Embed
 	return true;
 }
 
+// ---------------------------------------------------------------- tidy
+
+/** What `tidyVectors` found: one vector per lesson of `notes`, or why there are none. */
+export type TidyVectors = { vectors: Float32Array[] } | { reason: string };
+
+/** `tidyVectors` from the cache alone, without contacting the server; undefined unless every lesson has a vector. */
+export function cachedTidyVectors(dir: string, notes: Note[], info: EmbeddingInfo | undefined): Float32Array[] | undefined {
+	if (!info) return undefined;
+	try {
+		const vectors = readVectorCache(dir, info, true);
+		const out = lessonDocs(notes, info).map((d) => vectors.get(d.key));
+		return out.every((v) => v) ? (out as Float32Array[]) : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Lesson vectors for the tidy's similar-pair check, in the order of `notes` and their lessons.
+ * `wait`: embed lessons missing from the cache now and save them (the scheduled run has time);
+ * otherwise a missing lesson starts the background build and this tidy uses the word score alone.
+ * `child`: a subagent child; uses cached vectors only, without contacting the server or writing anything.
+ * Never throws.
+ */
+export async function tidyVectors(
+	dir: string,
+	notes: Note[],
+	opts: { embedding: () => EmbeddingApi | undefined; wait: boolean; child?: boolean },
+): Promise<TidyVectors> {
+	try {
+		const api = opts.embedding();
+		if (!api) return { reason: EMBEDDING_MISSING };
+		// A subagent child never writes the cache: it uses vectors that are already there, or none.
+		if (opts.child) {
+			const cached = cachedTidyVectors(dir, notes, api.status().info);
+			return cached ? { vectors: cached } : { reason: "하위 에이전트는 캐시에 있는 벡터만 씀" };
+		}
+		// A one-word query tells the server's model and document format, which key the cache.
+		const probe = await api.embedQueries(["lesson"]);
+		if (!probe) return { reason: api.statusLine() };
+		const info = probe.info;
+		const docs = lessonDocs(notes, info);
+		const vectors = readVectorCache(dir, info);
+		const missing = docs.filter((d) => !vectors.has(d.key));
+		if (missing.length && !opts.wait) {
+			startBuild(dir, info, opts.embedding);
+			return { reason: `교훈 ${missing.length}개의 벡터가 아직 없음` };
+		}
+		if (missing.length) {
+			const r = await api.embedDocuments(missing.map((d) => ({ title: d.title, text: d.text })), { timeoutMs: BUILD_TIMEOUT_MS, batch: BUILD_BATCH });
+			if (!r) return { reason: api.statusLine() };
+			if (r.info.model !== info.model || r.info.dim !== info.dim || r.info.docFormat !== info.docFormat) return { reason: "서버의 모델이 도중에 바뀜" };
+			const added = new Map(missing.map((d, i) => [d.key, r.vectors[i]] as const));
+			for (const [k, v] of added) vectors.set(k, v);
+			try {
+				writeVectors(dir, info, added);
+			} catch {
+				// The vectors are in hand; the next search or build saves them.
+			}
+		}
+		return { vectors: docs.map((d) => vectors.get(d.key)!) };
+	} catch (e: any) {
+		return { reason: `오류: ${e?.message ?? e}` };
+	}
+}
+
 // ---------------------------------------------------------------- search
 
 interface SemanticOptions {

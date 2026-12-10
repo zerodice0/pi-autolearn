@@ -6,7 +6,7 @@ import * as path from "node:path";
 import {
 	DEFAULT_RULES, NOTE_WARN_BYTES, defaultVaultOf, TopicCache, auditLessons, buildPromptBlock, claimTidy, discoverVaults, findingKey,
 	parseConfig, parseNote, pendingFindings, prepareDirs, readTidyState, renderIndex, tidyDue, titleSimilarity,
-	checkDirs, defaultSearchLimit, requestedSearchLimit, searchLessonsDetail, isExclusive, isProjectTopic, listTopics, ownTopics, planGroup, planPrefixMigration, planRename, renameTopics, projectRoot, projectTopic, readNotes, recordLesson, resolveProject, searchLessons, searchLimit, searchTopic, serializeNote,
+	MEANING_PAIR_COS, closestPairs, findingLine, stillReviewed, checkDirs, defaultSearchLimit, requestedSearchLimit, searchLessonsDetail, isExclusive, isProjectTopic, listTopics, ownTopics, planGroup, planPrefixMigration, planRename, renameTopics, projectRoot, projectTopic, readNotes, recordLesson, resolveProject, searchLessons, searchLimit, searchTopic, serializeNote,
 	replacedMeta, similarLessons, lessonTokens, setProjectChoice, updateConfig, vaultChoices, rebuildIndex, updateIndex, findConflictCopies, conflictLines, conflictWarning, notesSignature,
 } from "../lessons.ts";
 import type { Note, RecordInput } from "../lessons.ts";
@@ -946,6 +946,98 @@ test("audit: finds big notes, similar lessons by content even with different tit
 	expect(pendingFindings(again, reviewed)).toEqual(again);
 	expect(titleSimilarity("같은 제목", "같은  제목!")).toBe(1);
 	expect(titleSimilarity("", "x")).toBe(0);
+});
+
+test("closest pairs: only lessons that are each other's closest, at or above the cosine", () => {
+	// a-b are each other's closest; c's closest is b but b's is a; d is alone.
+	const v = (x: number, y: number, z = 0) => [x, y, z];
+	const vectors = [v(1, 0), v(0.99, 0.14), v(0.9, 0.44), v(0, 0, 1)];
+	const pairs = closestPairs(vectors, 0.5);
+	expect(pairs.map(({ i, j }) => [i, j])).toEqual([[0, 1]]);
+	expect(pairs[0].cos).toBeCloseTo(0.99, 2);
+	// Unnormalized vectors give the same pairs.
+	expect(closestPairs(vectors.map((x) => x.map((y) => y * 7)), 0.5).map(({ i, j }) => [i, j])).toEqual([[0, 1]]);
+	expect(closestPairs(vectors, 0.995)).toEqual([]);
+	expect(closestPairs([v(1, 0)])).toEqual([]);
+	expect(MEANING_PAIR_COS).toBe(0.88);
+});
+
+test("audit: with vectors, closest pairs by meaning are added to the word pairs and say so", () => {
+	const now = new Date(2026, 11, 1);
+	const mk = (topic: string, lessons: Note["lessons"]): Note => ({ topic, description: "d", frontExtra: [], intro: "", lessons });
+	const at = (title: string, body: string) => ({ title, meta: "2026-11-30 · p · h", body });
+	const notes = [
+		mk("tailnet", [
+			at("원격 로그인 셸이 fish인 호스트에는 명령을 sh -c로 감싼다", "fish는 bash 문법을 못 읽는다."),
+			at("fish 기기에는 bash -s로 스크립트를 보낸다", "표준 입력으로 넘긴다."),
+		]),
+		mk("ios", [
+			at("첫 실기기 빌드가 서명에서 멈추면 재시도한다", "codesign 프로비저닝 프로필 재시도 실기기"),
+			at("새 워크트리의 첫 실기기 실행은 서명 때문에 다시 한다", "codesign 프로비저닝 프로필 재시도 실기기"),
+		]),
+		mk("misc", [at("날씨", "비가 온다.")]),
+	];
+	const wordsOnly = auditLessons(notes, now).filter((f) => f.kind === "similar");
+	expect(wordsOnly).toHaveLength(1);
+	expect(wordsOnly[0]).toMatchObject({ a: { topic: "ios" }, b: { topic: "ios" } });
+	expect("meaning" in wordsOnly[0]).toBe(false);
+	// The fish pair shares few words but its vectors are each other's closest; the ios pair is found both ways.
+	const vectors = [[1, 0, 0, 0], [0.95, 0.31, 0, 0], [0, 0, 1, 0], [0, 0, 0.96, 0.28], [0, 1, 0, 0]];
+	const both = auditLessons(notes, now, { vectors }).filter((f) => f.kind === "similar");
+	expect(both.map((f) => (f.kind === "similar" ? [f.a.topic, f.b.topic, f.meaning !== undefined] : []))).toEqual([
+		["ios", "ios", true],
+		["tailnet", "tailnet", true],
+	]);
+	const fish = both[1] as Extract<typeof both[number], { kind: "similar" }>;
+	expect(fish.score).toBeLessThan(0.22);
+	expect(findingLine(fish)).toMatch(/^- similar \(0\.\d\d, meaning 0\.95\): `tailnet`/);
+	// The key ignores the scores, so a pair reviewed by words stays reviewed when meaning finds it too.
+	expect(findingKey(both[0])).toBe(findingKey(wordsOnly[0]));
+	// Vectors that do not match the lessons are ignored.
+	expect(auditLessons(notes, now, { vectors: vectors.slice(1) }).filter((f) => f.kind === "similar")).toEqual(wordsOnly);
+});
+
+test("audit: reviewed pairs are returned but do not use up maxPairs, so later pairs come up in later runs", () => {
+	const mk = (topic: string, lessons: Note["lessons"]): Note => ({ topic, description: "d", frontExtra: [], intro: "", lessons });
+	// Six lessons in three pairs that share two words; each lesson also has a word of its own.
+	const body = (k: number) => `pair${Math.floor(k / 2)}word shared${Math.floor(k / 2)}term own${k}word`;
+	const notes = [mk("t", Array.from({ length: 6 }, (_, k) => ({ title: `제목${k}`, meta: "2026-11-30 · p · h", body: body(k) })))];
+	const all = auditLessons(notes, new Date(2026, 11, 1)).filter((f) => f.kind === "similar");
+	expect(all).toHaveLength(3);
+	const first = auditLessons(notes, new Date(2026, 11, 1), { maxPairs: 1 }).filter((f) => f.kind === "similar");
+	expect(first).toHaveLength(1);
+	const reviewed = new Set(first.map(findingKey));
+	const second = auditLessons(notes, new Date(2026, 11, 1), { maxPairs: 1, reviewed }).filter((f) => f.kind === "similar");
+	expect(second).toHaveLength(2);
+	expect(second.filter((f) => !reviewed.has(findingKey(f)))).toHaveLength(1);
+	expect(pendingFindings(second, { last: "x", host: "h", reviewed: [...reviewed] })).toHaveLength(1);
+});
+
+test("tidy claim: a run without vectors keeps the pairs that meaning found and were reviewed, until a lesson changes", async () => {
+	const mk = (topic: string, lessons: Note["lessons"]): Note => ({ topic, description: "d", frontExtra: [], intro: "", lessons });
+	const at = (title: string, body: string) => ({ title, meta: "2026-11-30 · p · h", body });
+	const notes = [
+		mk("tailnet", [at("원격 명령 감싸기|호스트", "로그인 셸 문법 차이 때문이다."), at("스크립트는 표준 입력으로 보낸다", "여러 줄 작업에 쓴다.")]),
+		mk("misc", [at("날씨", "비가 온다.")]),
+	];
+	const vectors = [[1, 0], [0.95, 0.31], [0, 1]];
+	const day1 = auditLessons(notes, new Date(2026, 11, 1), { vectors });
+	const pairKey = findingKey(day1.find((f) => f.kind === "similar")!);
+	const env = recordEnv("tidy-keep");
+	const dirs = await prepareDirs(env.vaultPath, env.dir);
+	await claimTidy(dirs, "h", day1);
+	// Day 2 runs without vectors: the pair is not found, but its key stays reviewed.
+	const day2 = auditLessons(notes, new Date(2026, 11, 2));
+	expect(day2.filter((f) => f.kind === "similar")).toEqual([]);
+	await claimTidy(dirs, "h", day2, new Date(2026, 11, 2), stillReviewed(notes, readTidyState(dirs.dir)!.reviewed));
+	expect(readTidyState(dirs.dir)!.reviewed).toContain(pairKey);
+	// Day 3 has vectors again: nothing new to review.
+	expect(pendingFindings(auditLessons(notes, new Date(2026, 11, 3), { vectors }), readTidyState(dirs.dir)).filter((f) => f.kind === "similar")).toEqual([]);
+	// An edited or deleted lesson drops the key; other keys are left out too.
+	const edited = [mk("tailnet", [notes[0].lessons[0], at("스크립트는 표준 입력으로 보낸다", "바뀐 본문")]), notes[1]];
+	expect(stillReviewed(edited, [pairKey])).toEqual([]);
+	expect(stillReviewed([notes[1]], [pairKey])).toEqual([]);
+	expect(stillReviewed(notes, [pairKey, "big:tailnet", "small:misc:1"])).toEqual([pairKey]);
 });
 
 test("tidy state: due once a day, claimed findings stop counting except notes still too big", async () => {

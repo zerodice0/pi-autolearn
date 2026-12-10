@@ -14,6 +14,9 @@ import {
 	buildPromptBlock,
 	checkDirs,
 	claimTidy,
+	closestPairs,
+	findingKey,
+	stillReviewed,
 	conflictLines,
 	conflictWarning,
 	findConflictCopies,
@@ -98,7 +101,7 @@ import {
 } from "./schedule.ts";
 import { scheduleWizard } from "./wizard.ts";
 import { connectEmbedding, EMBEDDING_MISSING } from "./embedding-link.ts";
-import { searchLessonsSemanticDetail } from "./semantic.ts";
+import { cachedTidyVectors, searchLessonsSemanticDetail, tidyVectors } from "./semantic.ts";
 import { autolearnSetup } from "./setup.ts";
 
 const TOOLS = ["lesson_search", "lesson_record"];
@@ -147,7 +150,7 @@ ${findings.map(findingLine).join("\n")}
 
 Fix them with \`lesson_search\` and \`lesson_record\` only:
 - big: list the titles with \`lesson_search\` (empty query plus \`topic\`). Move groups of related lessons into narrower topics with action "move": \`<group>/<area>\` inside the same directory for a topic that is already in one, otherwise \`<topic>/<area>\` (give each new topic a description), and merge duplicates you find on the way. Aim for every note under 24KB.
-- similar: their words or titles overlap. Read both lessons. If they say the same thing, or one is an older version of the other, \`replace\` one with a merged body that keeps every distinct fact (the newer rule wins where they conflict; give \`newTitle\` when the merged lesson needs another title), then \`delete\` the other. If they differ, leave both.
+- similar: their words or titles overlap, or (with "meaning") an embedding found them closest to each other in meaning. Read both lessons; lessons of one topic are often close in meaning yet cover different cases. If they say the same thing, or one is an older version of the other, \`replace\` one with a merged body that keeps every distinct fact (the newer rule wins where they conflict; give \`newTitle\` when the merged lesson needs another title), then \`delete\` the other. If they differ, leave both.
 - small: if an existing broader topic clearly covers it, \`move\` its lessons there. Otherwise leave it.
 ${stale ? "- Also, in each topic you open, look for a lesson that a newer lesson replaced (a newer decision, version or procedure). Merge what is still true into the newer one and delete the outdated one.\n" : ""}Never delete a lesson whose content is not kept in another lesson; deleted lessons go to archive/. Do not rewrite lessons that need no change. Keep lessons in Korean.
 
@@ -224,7 +227,7 @@ export default function autolearn(pi: ExtensionAPI) {
 	const extensionPath = fileURLToPath(import.meta.url);
 	/** Per-host state: the last prompt in any session here (puts scheduled runs off) and the run notices already shown. */
 	const localFile = () => path.join(getAgentDir(), "autolearn-local.json");
-	type Local = { lastPrompt?: string; seenRuns?: Record<string, string> };
+	type Local = { lastPrompt?: string; seenRuns?: Record<string, string>; embeddingExtension?: string };
 	const readLocal = (): Local => {
 		try {
 			const raw = JSON.parse(fs.readFileSync(localFile(), "utf8"));
@@ -292,14 +295,33 @@ export default function autolearn(pi: ExtensionAPI) {
 			return [path.dirname(process.execPath)];
 		}
 	};
+	/**
+	 * Entry file of the embedding provider loaded in this session (it registers `/embedding`). The timer's
+	 * pi loads no other extension, so it loads this one too, or the tidy finds similar pairs by words only.
+	 */
+	const embeddingExtension = (): string | undefined => {
+		try {
+			const c = pi.getCommands().find((x) => x.name === "embedding" && x.source === "extension");
+			const found = c?.sourceInfo?.path && fs.existsSync(c.sourceInfo.path) ? c.sourceInfo.path : undefined;
+			// Remember it, so a session started without the provider does not drop it from the timer.
+			if (found) {
+				if (readLocal().embeddingExtension !== found) writeLocal((l) => void (l.embeddingExtension = found));
+				return found;
+			}
+		} catch {}
+		const known = readLocal().embeddingExtension;
+		return known && fs.existsSync(known) ? known : undefined;
+	};
 	const timerSpec = (f: Folder, sc: Schedule): TimerSpec => {
 		const name = timerName(f.vault, f.folder, f.dir);
+		const provider = embeddingExtension();
 		const argv = [
 			piLauncher(),
 			...["-p", "--no-session", "-ne", "--no-mcp", "-ns", "-np", "-nc", "-na"],
 			...["--tools", TOOLS.join(",")],
 			...["--model", sc.model],
 			...(sc.thinking ? ["--thinking", sc.thinking] : []),
+			...(provider ? ["-e", provider] : []),
 			...["-e", extensionPath, "--autolearn-tidy", f.dir, "--", TRIGGER],
 		];
 		const dirs = [...nodeDirs(), path.dirname(argv[0]), ...(process.platform === "darwin" ? ["/opt/homebrew/bin"] : []), "/usr/local/bin", "/usr/bin", "/bin"];
@@ -456,14 +478,23 @@ export default function autolearn(pi: ExtensionAPI) {
 			return undefined;
 		}
 		const depth = DEPTHS[sc?.depth ?? DEFAULT_DEPTH];
-		const all = auditLessons(readNotes(f.dir), now, { maxPairs: depth.maxPairs, score: depth.score });
-		const findings = pendingFindings(all, readTidyState(f.dir));
+		const notes = readNotes(f.dir);
+		const state = readTidyState(f.dir);
+		const tv = await tidyVectors(f.dir, notes, { embedding: () => connectEmbedding(pi), wait: true });
+		log("vectors" in tv ? "비슷한 쌍: 단어와 의미(임베딩)로 찾음" : `비슷한 쌍: 단어로만 찾음 (${tv.reason})`);
+		const all = auditLessons(notes, now, {
+			maxPairs: depth.maxPairs,
+			score: depth.score,
+			vectors: "vectors" in tv ? tv.vectors : undefined,
+			reviewed: new Set(state?.reviewed),
+		});
+		const findings = pendingFindings(all, state);
 		if (!findings.length) {
 			log("정리할 교훈이 없음");
 			await appendRun(f, { at: now.toISOString(), host, status: "nothing" });
 			return undefined;
 		}
-		await claimTidy(await prepareDirs(f.vaultPath, f.dir), host, all, now);
+		await claimTidy(await prepareDirs(f.vaultPath, f.dir), host, all, now, stillReviewed(notes, state?.reviewed ?? []));
 		h.started = true;
 		h.findings = findings.length;
 		h.schedule = sc;
@@ -923,10 +954,14 @@ export default function autolearn(pi: ExtensionAPI) {
 		if (!force && readSchedule(read)) return undefined;
 		const state = readTidyState(read);
 		if (!force && !tidyDue(state)) return undefined;
-		const all = auditLessons(readNotes(read));
-		const findings = force ? all : pendingFindings(all, state);
+		const notes = readNotes(read);
+		const tv = await tidyVectors(read, notes, { embedding: () => connectEmbedding(pi), wait: false, child });
+		const reviewed = new Set(state?.reviewed);
+		const all = auditLessons(notes, new Date(), { vectors: "vectors" in tv ? tv.vectors : undefined, reviewed });
+		// A tidy run on request also shows big notes and small topics it showed before, but not reviewed pairs.
+		const findings = force ? all.filter((f) => f.kind !== "similar" || !reviewed.has(findingKey(f))) : pendingFindings(all, state);
 		if (!findings.length) return undefined;
-		await claimTidy(await prepareDirs(s.vaultPath, s.dir), hostName(cfg), all);
+		await claimTidy(await prepareDirs(s.vaultPath, s.dir), hostName(cfg), all, new Date(), stillReviewed(notes, state?.reviewed ?? []));
 		return findings;
 	};
 
@@ -979,8 +1014,12 @@ export default function autolearn(pi: ExtensionAPI) {
 	const pendingByDepth = (dir: string): Record<Depth, number> => {
 		const notes = readNotes(dir);
 		const state = readTidyState(dir);
+		const reviewed = new Set(state?.reviewed);
+		// Counts from cached vectors only: the wizard must not wait for the server.
+		const vectors = cachedTidyVectors(dir, notes, connectEmbedding(pi)?.status().info);
+		const meaningPairs = vectors ? closestPairs(vectors) : undefined;
 		return Object.fromEntries(
-			DEPTH_NAMES.map((d) => [d, pendingFindings(auditLessons(notes, new Date(), { maxPairs: DEPTHS[d].maxPairs, score: DEPTHS[d].score }), state).length]),
+			DEPTH_NAMES.map((d) => [d, pendingFindings(auditLessons(notes, new Date(), { maxPairs: DEPTHS[d].maxPairs, score: DEPTHS[d].score, meaningPairs, reviewed }), state).length]),
 		) as Record<Depth, number>;
 	};
 	const saveSchedule = async (f: Folder, sc: Omit<Schedule, "updated" | "updatedBy">) => {
