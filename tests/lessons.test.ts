@@ -114,6 +114,10 @@ test("record: replace updates body and date keeping project and host, delete rem
 	});
 	// The lesson keeps the project and host where it was first learned; only the date moves.
 	expect(readNotes(env.dir)[0].lessons).toEqual([{ title: add.title, meta: "2027-01-02 · alpha · devbox", body: "바뀐 본문" }]);
+	// The text that the replace overwrote is kept in the archive, marked 고침, apart from deletions (지움).
+	const archivePath = path.join(env.dir, "archive", "git-worktree.md");
+	expect(fs.readFileSync(archivePath, "utf8")).toContain(`## ${add.title}\n*2026-11-25 · alpha · devbox · 고침 2027-01-02*\n\n${add.body}\n`);
+	expect(fs.readFileSync(archivePath, "utf8")).not.toContain("지움");
 	const updatedIndex = fs.readFileSync(index, "utf8");
 	expect(updatedIndex).toContain("Updated summary");
 	expect(updatedIndex).not.toContain("stale index");
@@ -123,7 +127,11 @@ test("record: replace updates body and date keeping project and host, delete rem
 	expect(fs.existsSync(path.join(env.dir, "topics", "git-worktree.md"))).toBe(false);
 	const archive = path.join(env.dir, "archive", "git-worktree.md");
 	expect(deleted.message).toContain(archive);
-	expect(fs.readFileSync(archive, "utf8")).toContain(`## ${add.title}\n*2027-01-02 · alpha · devbox · 지움 2026-11-25*\n\n바뀐 본문`);
+	const archiveText = fs.readFileSync(archive, "utf8");
+	expect(archiveText).toContain(`## ${add.title}\n*2027-01-02 · alpha · devbox · 지움 2026-11-25*\n\n바뀐 본문`);
+	// Both versions are there: the one before the replace and the deleted one.
+	expect(archiveText).toContain(`${add.body}`);
+	expect(archiveText.match(/^## /gm)).toHaveLength(2);
 	const finalIndex = fs.readFileSync(index, "utf8");
 	expect(finalIndex).toContain("아직 기록된 교훈이 없다.");
 	expect(finalIndex).not.toContain(add.title);
@@ -689,7 +697,7 @@ test("only topics/ and AUTOLEARN.md are touched; other files directly in the les
 	await recordLesson(env, { ...add, body: "zebra 본문" });
 	await recordLesson(env, { ...add, action: "replace", body: "zebra 고친 본문", description: undefined });
 	for (const [name, text] of Object.entries(others)) expect(fs.readFileSync(path.join(env.dir, name), "utf8")).toBe(text);
-	expect(fs.readdirSync(env.dir).sort()).toEqual(["AUTOLEARN.md", "index.md", "repo-a.md", "topics"]);
+	expect(fs.readdirSync(env.dir).sort()).toEqual(["AUTOLEARN.md", "archive", "index.md", "repo-a.md", "topics"]);
 	expect(readNotes(env.dir).map((n) => n.topic)).toEqual([add.topic]);
 	const found = searchLessons(env.dir, { query: "zebra" });
 	expect(found).toContain("1개 중 1개 표시");
@@ -1252,23 +1260,80 @@ test("default vault: used for projects without a rule or choice, inferred from o
 	expect(resolveProject("/p/new", parseConfig({ defaultVault: "work-docs", rules }), vaults)).toMatchObject({ kind: "off" });
 });
 
-// Known risk (docs/LESSONS.md): withLock serializes writes only inside one process, so separate pi
-// processes that record into the same topic can overwrite each other's read-modify-write.
-// `test.failing` keeps the suite green while the loss reproduces; switch to `test` once a
-// cross-process guard (file lock or mtime recheck) lands.
-test.failing("record: concurrent processes writing one topic keep every lesson", async () => {
+const worker = path.join(import.meta.dir, "fixtures", "record-worker.ts");
+
+/** Run `workers` copies of the record worker, each with its own HOME and PI_CODING_AGENT_DIR. */
+async function runWorkers(env: ReturnType<typeof recordEnv>, topic: string, mode: string, workers: number, each: number, toTopic = "") {
+	const procs = Array.from({ length: workers }, (_, k) => {
+		const home = mkdir(path.join(env.vaultPath, "..", `home-${path.basename(env.vaultPath)}-${k}`));
+		return Bun.spawn([process.execPath, worker, env.vaultPath, env.dir, topic, `w${k}`, String(each), mode, toTopic], {
+			stderr: "pipe",
+			env: { ...process.env, HOME: home, PI_CODING_AGENT_DIR: path.join(home, "agent") },
+		});
+	});
+	const out = await Promise.all(procs.map(async (p) => ({ code: await p.exited, err: await new Response(p.stderr).text() })));
+	for (const o of out) expect(o.err).toBe("");
+	expect(out.map((o) => o.code)).toEqual(Array(workers).fill(0));
+}
+
+test("record: concurrent processes writing one topic keep every lesson, whatever their HOME and agent dir", async () => {
 	const env = recordEnv("record-cross-process");
 	await recordLesson(env, add);
 	const workers = 4;
 	const each = 10;
-	const worker = path.join(import.meta.dir, "fixtures", "record-worker.ts");
-	const procs = Array.from({ length: workers }, (_, k) =>
-		Bun.spawn([process.execPath, worker, env.vaultPath, env.dir, add.topic, `w${k}`, String(each)], { stderr: "pipe" }),
-	);
-	const codes = await Promise.all(procs.map((p) => p.exited));
-	expect(codes).toEqual(Array(workers).fill(0));
+	await runWorkers(env, add.topic, "add", workers, each);
 	const titles = readNotes(env.dir, add.topic)[0].lessons.map((l) => l.title);
 	expect(titles).toHaveLength(workers * each + 1);
+	expect(new Set(titles).size).toBe(titles.length);
+	// The index was rebuilt under the same lock, so it matches the final notes.
+	expect(fs.readFileSync(path.join(env.dir, "AUTOLEARN.md"), "utf8")).toBe(renderIndex(readNotes(env.dir)));
+	// No lock is left behind.
+	expect(fs.readdirSync(env.dir).sort()).toEqual(["AUTOLEARN.md", "topics"]);
+}, 60_000);
+
+test("record: concurrent replace and delete keep every deleted lesson and every overwritten body in the archive", async () => {
+	const env = recordEnv("record-cross-process-churn");
+	await recordLesson(env, add);
+	const workers = 3;
+	const each = 6;
+	await runWorkers(env, add.topic, "churn", workers, each);
+	// Each worker adds `each` lessons, replaces each once and deletes the even ones.
+	const left = readNotes(env.dir, add.topic)[0].lessons;
+	expect(left).toHaveLength(1 + (workers * each) / 2);
+	expect(left.filter((l) => l.title !== add.title).every((l) => l.body.endsWith("고친 본문"))).toBe(true);
+	const archive = fs.readFileSync(path.join(env.dir, "archive", `${add.topic}.md`), "utf8");
+	expect(archive.match(/지움 \d{4}-\d{2}-\d{2}\*$/gm)).toHaveLength((workers * each) / 2);
+	const before = archive.match(/고침 \d{4}-\d{2}-\d{2}\*$/gm) ?? [];
+	expect(before).toHaveLength(workers * each);
+	for (let k = 0; k < workers; k++) for (let i = 0; i < each; i++) expect(archive).toContain(`w${k}가 기록한 ${i}번째 교훈이다.`);
+	expect(fs.readFileSync(path.join(env.dir, "AUTOLEARN.md"), "utf8")).toBe(renderIndex(readNotes(env.dir)));
+}, 60_000);
+
+test("record: concurrent moves between two topics and adds from other processes lose no lesson", async () => {
+	const env = recordEnv("record-cross-process-move");
+	await recordLesson(env, add);
+	const workers = 3;
+	const each = 5;
+	// Every worker adds to `git-worktree` and moves each lesson to `other-topic` (which `add` creates once).
+	await recordLesson(env, { ...add, topic: "other-topic", title: "Seed", description: "Other" });
+	await runWorkers(env, add.topic, "move", workers, each, "other-topic");
+	const titles = readNotes(env.dir).flatMap((n) => n.lessons.map((l) => l.title));
+	expect(titles).toHaveLength(workers * each + 2);
+	expect(new Set(titles).size).toBe(titles.length);
+	expect(readNotes(env.dir, "other-topic")[0].lessons).toHaveLength(workers * each + 1);
+}, 60_000);
+
+test("record: a similar lesson added by two processes at once is accepted once, not twice", async () => {
+	const env = recordEnv("record-cross-process-similar");
+	await recordLesson(env, add);
+	const results = await Promise.all(
+		Array.from({ length: 2 }, (_, k) =>
+			Bun.spawn([process.execPath, worker, env.vaultPath, env.dir, "second-topic", `s${k}`, "1", "similar"], { stderr: "pipe" }).exited,
+		),
+	);
+	// The duplicate check and the write happen under one lock: exactly one of them wins.
+	expect(results.slice().sort()).toEqual([0, 1]);
+	expect(readNotes(env.dir, "second-topic")[0].lessons).toHaveLength(1);
 }, 60_000);
 
 const NO_TOPIC = ["null", "", "  ", "NULL", "undefined", "None", " Null\n"];

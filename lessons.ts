@@ -8,6 +8,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { withFolderLock } from "./folderlock.ts";
 import { type LockFile, tryLockFile } from "./lockfile.ts";
 
 // ---------------------------------------------------------------- limits
@@ -864,14 +865,17 @@ async function archiveDir(dirs: Dirs): Promise<string> {
 	return archive;
 }
 
-/** Append a deleted lesson to `archive/<topic>.md`, which search, the prompt and the index never read. */
-async function archiveLesson(dirs: Dirs, topic: string, l: Lesson, when: string): Promise<string> {
+/**
+ * Append a lesson as it was before a delete (`지움`) or a replace (`고침`) to `archive/<topic>.md`,
+ * which search, the prompt and the index never read. The archive only grows.
+ */
+async function archiveLesson(dirs: Dirs, topic: string, l: Lesson, when: string, kind: "지움" | "고침" = "지움"): Promise<string> {
 	const base = await archiveDir(dirs);
 	await ensureGroup(base, topic);
 	const file = path.join(base, `${topic}.md`);
 	await withLock(file, async () => {
-		const prev = readRegularFile(file) ?? `# ${topic} 보관함\n\n지운 교훈을 보관한다. 검색, 주제 목록과 ${INDEX_FILE}에는 나오지 않는다.\n`;
-		const meta = `${l.meta ? `${l.meta} · ` : ""}지움 ${when}`;
+		const prev = readRegularFile(file) ?? `# ${topic} 보관함\n\n지우거나 고치기 전의 교훈을 보관한다. 검색, 주제 목록과 ${INDEX_FILE}에는 나오지 않는다.\n`;
+		const meta = `${l.meta ? `${l.meta} · ` : ""}${kind} ${when}`;
 		await atomicWrite(file, `${prev.trimEnd()}\n\n${lessonText({ ...l, meta })}\n`);
 	});
 	return file;
@@ -914,56 +918,69 @@ export async function recordLesson(env: RecordEnv, input: RecordInput): Promise<
 
 	const dirs = await prepareDirs(env.vaultPath, env.dir);
 	const file = path.join(dirs.topics, `${topic}.md`);
-	const result = await withLock(file, async () => {
-		const existing = loadNote(dirs.topics, topic);
-		const exists = existing !== undefined;
-		const note = existing ?? emptyNote(topic);
-		const idx = note.lessons.findIndex((l) => sameTitle(l.title, title));
-		let verb: string;
-		let renamed: string | undefined;
-		let removed: Lesson | undefined;
-		if (input.action === "add") {
-			if (!exists && !description) throw new Error(`Topic "${topic}" is new; "description" is required to create it.`);
-			if (idx >= 0)
-				throw new Error(
-					`A lesson titled "${note.lessons[idx].title}" already exists in "${topic}". Use action "replace" to update it.\n\n${show(topic, note.lessons[idx])}`,
-				);
-			if (!input.force) {
-				const similar = similarLessons(readNotes(dirs.dir), { title, body });
-				if (similar.length) throw new Error(similarError(similar));
-			}
-			note.lessons.push({ title, meta: metaLine(env), body });
-			verb = exists ? "Added" : "Created topic and added";
-		} else {
-			if (!exists) throw new Error(`Topic "${topic}" does not exist.`);
-			if (idx < 0) throw new Error(`No lesson titled "${title}" in "${topic}". Existing titles:\n${titleList(note)}`);
-			if (input.action === "replace") {
-				const old = note.lessons[idx];
-				renamed = newTitle !== undefined && newTitle !== old.title ? newTitle : undefined;
-				const clash = renamed === undefined ? undefined : note.lessons.find((l, i) => i !== idx && sameTitle(l.title, renamed!));
-				if (clash) throw new Error(`A lesson titled "${clash.title}" already exists in "${topic}"; choose another newTitle.\n\n${show(topic, clash)}`);
-				note.lessons[idx] = { title: renamed ?? old.title, meta: replacedMeta(old.meta, env), body: body || old.body };
-				verb = "Replaced";
+	// One lock for the whole read-modify-write: duplicate check, note, archive and index.
+	return withFolderLock(dirs.dir, async (check) => {
+		const result = await withLock(file, async () => {
+			const existing = loadNote(dirs.topics, topic);
+			const exists = existing !== undefined;
+			const note = existing ?? emptyNote(topic);
+			const idx = note.lessons.findIndex((l) => sameTitle(l.title, title));
+			let verb: string;
+			let renamed: string | undefined;
+			let removed: Lesson | undefined;
+			let before: Lesson | undefined;
+			if (input.action === "add") {
+				if (!exists && !description) throw new Error(`Topic "${topic}" is new; "description" is required to create it.`);
+				if (idx >= 0)
+					throw new Error(
+						`A lesson titled "${note.lessons[idx].title}" already exists in "${topic}". Use action "replace" to update it.\n\n${show(topic, note.lessons[idx])}`,
+					);
+				if (!input.force) {
+					const similar = similarLessons(readNotes(dirs.dir), { title, body });
+					if (similar.length) throw new Error(similarError(similar));
+				}
+				note.lessons.push({ title, meta: metaLine(env), body });
+				verb = exists ? "Added" : "Created topic and added";
 			} else {
-				[removed] = note.lessons.splice(idx, 1);
-				verb = "Deleted";
+				if (!exists) throw new Error(`Topic "${topic}" does not exist.`);
+				if (idx < 0) throw new Error(`No lesson titled "${title}" in "${topic}". Existing titles:\n${titleList(note)}`);
+				if (input.action === "replace") {
+					const old = note.lessons[idx];
+					renamed = newTitle !== undefined && newTitle !== old.title ? newTitle : undefined;
+					const clash = renamed === undefined ? undefined : note.lessons.find((l, i) => i !== idx && sameTitle(l.title, renamed!));
+					if (clash) throw new Error(`A lesson titled "${clash.title}" already exists in "${topic}"; choose another newTitle.\n\n${show(topic, clash)}`);
+					note.lessons[idx] = { title: renamed ?? old.title, meta: replacedMeta(old.meta, env), body: body || old.body };
+					// Keep the text that is overwritten; a replace that changes neither title nor body loses nothing.
+					if (note.lessons[idx].title !== old.title || note.lessons[idx].body !== old.body) before = old;
+					verb = "Replaced";
+				} else {
+					[removed] = note.lessons.splice(idx, 1);
+					verb = "Deleted";
+				}
 			}
-		}
-		if (description && input.action !== "delete") note.description = description;
-		const content = serializeNote(note);
-		// Archive first: if the note write then fails, the lesson exists twice instead of nowhere.
-		const archived = removed ? await archiveLesson(dirs, topic, removed, today(env.now ?? new Date())) : undefined;
-		await writeOrRemove(dirs.topics, topic, note, content);
-		return { verb, renamed, bytes: Buffer.byteLength(content), archived };
+			if (description && input.action !== "delete") note.description = description;
+			const content = serializeNote(note);
+			// Archive first: if the note write then fails, the lesson exists twice instead of nowhere.
+			check();
+			const when = today(env.now ?? new Date());
+			const archived = removed
+				? await archiveLesson(dirs, topic, removed, when)
+				: before
+					? await archiveLesson(dirs, topic, before, when, "고침")
+					: undefined;
+			check();
+			await writeOrRemove(dirs.topics, topic, note, content);
+			return { verb, renamed, bytes: Buffer.byteLength(content), archived };
+		});
+		const indexError = await reindexQuietly(dirs);
+		const warning = sizeWarning(topic, result.bytes);
+		const archived = result.archived ? ` (${input.action === "replace" ? "previous text" : "deleted lesson"} archived to ${result.archived})` : "";
+		return {
+			path: file,
+			message: `${result.verb} lesson "${title}"${result.renamed ? ` (now "${result.renamed}")` : ""} in topic "${topic}": ${file}${archived}${warning ? `\n${warning}` : ""}${indexError}`,
+			warning,
+		};
 	});
-	const indexError = await reindexQuietly(dirs);
-	const warning = sizeWarning(topic, result.bytes);
-	const archived = result.archived ? ` (archived to ${result.archived})` : "";
-	return {
-		path: file,
-		message: `${result.verb} lesson "${title}"${result.renamed ? ` (now "${result.renamed}")` : ""} in topic "${topic}": ${file}${archived}${warning ? `\n${warning}` : ""}${indexError}`,
-		warning,
-	};
 }
 
 /** Move a lesson to another topic, keeping its meta line. Creates the destination when `description` is given. */
@@ -976,35 +993,39 @@ async function moveLesson(env: RecordEnv, from: string, title: string, toTopic: 
 	const dst = path.join(dirs.topics, `${to}.md`);
 	// Always lock in path order so two opposite moves cannot wait on each other.
 	const [first, second] = [src, dst].sort();
-	const result = await withLock(first, () =>
-		withLock(second, async () => {
-			const source = loadNote(dirs.topics, from);
-			if (!source) throw new Error(`Topic "${from}" does not exist.`);
-			const idx = source.lessons.findIndex((l) => sameTitle(l.title, title));
-			if (idx < 0) throw new Error(`No lesson titled "${title}" in "${from}". Existing titles:\n${titleList(source)}`);
-			const existing = loadNote(dirs.topics, to);
-			if (!existing && !description) throw new Error(`Topic "${to}" is new; "description" is required to create it.`);
-			const dest = existing ?? emptyNote(to);
-			const clash = dest.lessons.find((l) => sameTitle(l.title, title));
-			if (clash) throw new Error(`A lesson titled "${clash.title}" already exists in "${to}". Merge them with replace/delete instead.\n\n${show(to, clash)}`);
-			const [lesson] = source.lessons.splice(idx, 1);
-			dest.lessons.push(lesson);
-			if (description) dest.description = description;
-			// Destination first: a failure in between leaves a duplicate, never a lost lesson.
-			const destText = serializeNote(dest);
-			await ensureGroup(dirs.topics, to);
-			await atomicWrite(dst, destText);
-			await writeOrRemove(dirs.topics, from, source, serializeNote(source));
-			return { bytes: Buffer.byteLength(destText), title: lesson.title };
-		}),
-	);
-	const indexError = await reindexQuietly(dirs);
-	const warning = sizeWarning(to, result.bytes);
-	return {
-		path: dst,
-		message: `Moved lesson "${result.title}" from "${from}" to "${to}": ${dst}${warning ? `\n${warning}` : ""}${indexError}`,
-		warning,
-	};
+	return withFolderLock(dirs.dir, async (check) => {
+		const result = await withLock(first, () =>
+			withLock(second, async () => {
+				const source = loadNote(dirs.topics, from);
+				if (!source) throw new Error(`Topic "${from}" does not exist.`);
+				const idx = source.lessons.findIndex((l) => sameTitle(l.title, title));
+				if (idx < 0) throw new Error(`No lesson titled "${title}" in "${from}". Existing titles:\n${titleList(source)}`);
+				const existing = loadNote(dirs.topics, to);
+				if (!existing && !description) throw new Error(`Topic "${to}" is new; "description" is required to create it.`);
+				const dest = existing ?? emptyNote(to);
+				const clash = dest.lessons.find((l) => sameTitle(l.title, title));
+				if (clash) throw new Error(`A lesson titled "${clash.title}" already exists in "${to}". Merge them with replace/delete instead.\n\n${show(to, clash)}`);
+				const [lesson] = source.lessons.splice(idx, 1);
+				dest.lessons.push(lesson);
+				if (description) dest.description = description;
+				// Destination first: a failure in between leaves a duplicate, never a lost lesson.
+				const destText = serializeNote(dest);
+				check();
+				await ensureGroup(dirs.topics, to);
+				await atomicWrite(dst, destText);
+				check();
+				await writeOrRemove(dirs.topics, from, source, serializeNote(source));
+				return { bytes: Buffer.byteLength(destText), title: lesson.title };
+			}),
+		);
+		const indexError = await reindexQuietly(dirs);
+		const warning = sizeWarning(to, result.bytes);
+		return {
+			path: dst,
+			message: `Moved lesson "${result.title}" from "${from}" to "${to}": ${dst}${warning ? `\n${warning}` : ""}${indexError}`,
+			warning,
+		};
+	});
 }
 
 /** A topic left without lessons (and without hand-written intro) is removed instead of kept empty. */
@@ -1019,9 +1040,10 @@ async function writeOrRemove(topics: string, topic: string, note: Note, content:
 	}
 }
 
+/** Rebuild the index from inside a folder lock (the locked `rebuildIndex` would wait for itself). */
 async function reindexQuietly(dirs: Dirs): Promise<string> {
 	try {
-		await rebuildIndex(dirs);
+		await writeIndex(dirs);
 		return "";
 	} catch (e) {
 		return `\nThe note was saved, but ${INDEX_FILE} could not be rebuilt: ${e instanceof Error ? e.message : String(e)}`;
@@ -1086,10 +1108,15 @@ export function listTopics(dir: string): string[] {
 /**
  * Apply renames. Every target is checked first (valid, not existing, not duplicated), so nothing
  * changes when one would collide. Each note is rewritten under its new name (the H1 follows) before
- * the old file is removed; its archive file follows when the new archive name is free.
+ * the old file is removed; its archive file follows when the new archive name is free. The whole
+ * rename runs under the folder lock, so other processes cannot write between its steps.
  */
 export async function renameTopics(dirs: Dirs, plan: Rename[]): Promise<string[]> {
 	if (!plan.length) return [];
+	return withFolderLock(dirs.dir, (check) => renameTopicsLocked(dirs, plan, check));
+}
+
+async function renameTopicsLocked(dirs: Dirs, plan: Rename[], check: () => void): Promise<string[]> {
 	const existing = new Set(listTopics(dirs.dir));
 	const targets = new Set<string>();
 	for (const r of plan) {
@@ -1107,6 +1134,7 @@ export async function renameTopics(dirs: Dirs, plan: Rename[]): Promise<string[]
 		const src = path.join(dirs.topics, `${r.from}.md`);
 		const dst = path.join(dirs.topics, `${r.to}.md`);
 		const [first, second] = [src, dst].sort();
+		check();
 		await withLock(first, () =>
 			withLock(second, async () => {
 				const note = loadNote(dirs.topics, r.from);
@@ -1123,6 +1151,7 @@ export async function renameTopics(dirs: Dirs, plan: Rename[]): Promise<string[]
 		if (lstatQuiet(oldArchive)?.isFile()) {
 			const newArchive = path.join(archive, `${r.to}.md`);
 			await ensureGroup(archive, r.to);
+			check();
 			await withLock(newArchive, async () => {
 				const target = readRegularFile(newArchive);
 				if (target === undefined) await fsp.rename(oldArchive, newArchive);
@@ -1138,7 +1167,7 @@ export async function renameTopics(dirs: Dirs, plan: Rename[]): Promise<string[]
 		}
 		done.push(note);
 	}
-	await rebuildIndex(dirs);
+	await writeIndex(dirs);
 	return done;
 }
 
@@ -1208,6 +1237,11 @@ export interface IndexResult {
  * Then the generated pre-0.7.0 `INDEX.md` and sync conflict copies of the index are removed.
  */
 export async function updateIndex(dirs: Dirs): Promise<IndexResult> {
+	return withFolderLock(dirs.dir, () => writeIndex(dirs));
+}
+
+/** updateIndex for a caller that already holds the folder lock. */
+async function writeIndex(dirs: Dirs): Promise<IndexResult> {
 	const file = path.join(dirs.dir, INDEX_FILE);
 	const written = await withLock(file, async () => {
 		const content = renderIndex(readNotes(dirs.dir));
@@ -1227,7 +1261,7 @@ export async function updateIndex(dirs: Dirs): Promise<IndexResult> {
 	return { file, written, removed };
 }
 
-/** Regenerate `<dir>/AUTOLEARN.md` (see updateIndex) and return its path. */
+/** Regenerate `<dir>/AUTOLEARN.md` (see updateIndex) under the folder lock and return its path. */
 export async function rebuildIndex(dirs: Dirs): Promise<string> {
 	return (await updateIndex(dirs)).file;
 }
@@ -1339,6 +1373,12 @@ export function findConflictCopies(dir: string): ConflictCopy[] {
 					const origText = readRegularFile(path.join(dir, c.original));
 					const orig = origText === undefined ? [] : parseNote(origText, topic).lessons;
 					for (const l of copy) {
+						// An archive keeps every version of a title, so a copy matches when an identical entry exists.
+						if (area === "archive") {
+							if (!orig.some((o) => sameTitle(o.title, l.title) && o.meta.trim() === l.meta.trim() && o.body.trim() === l.body.trim()))
+								c.onlyInCopy.push(l.title);
+							continue;
+						}
 						const same = orig.find((o) => sameTitle(o.title, l.title));
 						if (!same) c.onlyInCopy.push(l.title);
 						else if (same.body.trim() !== l.body.trim()) c.changed++;
