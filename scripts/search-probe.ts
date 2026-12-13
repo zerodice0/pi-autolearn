@@ -445,7 +445,7 @@ async function replay(a: Args): Promise<void> {
 			if (res.kind === "ask") r = "no vault rule or choice for the project";
 			else if (res.kind === "off") r = "project off or vault not found on this host";
 			// Without a rule or a stored choice a project gets the default vault; for a project that is not on this host that is only a guess.
-			else if (!res.ruled && !Object.hasOwn(cfg.projects, root) && !fs.existsSync(e.cwd)) r = "project not on this host and no rule or choice (only the default vault would apply)";
+			else if (!res.ruled && !lessons.projectEntry(cfg.projects, root) && !fs.existsSync(e.cwd)) r = "project not on this host and no rule or choice (only the default vault would apply)";
 			else {
 				const dir = lessons.checkDirs(res.vaultPath, res.dir)?.dir;
 				// Replay sends the vault's lessons to the embedding server; a vault switched off there is left out.

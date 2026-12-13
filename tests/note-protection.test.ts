@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import autolearn from "../index.ts";
 import {
-	REFERENCE_NOTICE, ORIGIN_MARKERS, auditLessons, readNotes, buildPromptBlock, metaLine, parseNote, prepareDirs, rebuildIndex, recordLesson, renameTopics,
+	MergeSources, type Finding, REFERENCE_NOTICE, ORIGIN_MARKERS, auditLessons, readNotes, buildPromptBlock, metaLine, parseNote, prepareDirs, rebuildIndex, recordLesson, renameTopics,
 	replacedMeta, scanReport, scanSecrets, searchLessons, serializeNote,
 } from "../lessons.ts";
 import { findSecrets, redact, REDACTED } from "../secrets.ts";
@@ -55,6 +55,26 @@ test("moving or deleting the last lesson keeps the note's extra frontmatter and 
 	expect(fs.existsSync(path.join(dirs.topics, "tools.md"))).toBe(false);
 });
 
+test("blank frontmatter lines alone do not keep an emptied note, but a real extra line does", async () => {
+	const e = env();
+	const dirs = await prepareDirs(e.vaultPath, e.dir);
+	const write = (topic: string, text: string) => fs.writeFileSync(path.join(dirs.topics, `${topic}.md`), text);
+	const lesson = "## Only\n*2026-11-01 · alpha · devbox*\n\n본문\n";
+	write("blank", `---\ndescription: B\n\n---\n# blank\n\n${lesson}`);
+	write("blank2", `---\ndescription: B2\n\n---\n# blank2\n\n${lesson}`);
+	write("mixed", `---\ndescription: M\ntags: [x]\n\n---\n# mixed\n\n${lesson}`);
+	await recordLesson(e, { action: "delete", topic: "blank", title: "Only" });
+	await recordLesson(e, { action: "move", topic: "blank2", title: "Only", toTopic: "elsewhere", description: "E" });
+	await recordLesson(e, { action: "delete", topic: "mixed", title: "Only" });
+	expect(fs.existsSync(path.join(dirs.topics, "blank.md"))).toBe(false);
+	expect(fs.existsSync(path.join(dirs.topics, "blank2.md"))).toBe(false);
+	expect(fs.readFileSync(path.join(dirs.topics, "mixed.md"), "utf8")).toContain("tags: [x]");
+	// A live note keeps its blank line as written.
+	write("live", `---\ndescription: L\n\n---\n# live\n\n${lesson}`);
+	await recordLesson(e, { action: "replace", topic: "live", title: "Only", body: "새 본문" });
+	expect(fs.readFileSync(path.join(dirs.topics, "live.md"), "utf8")).toContain("description: L\n\n---");
+});
+
 test("a note kept only for its frontmatter is not a tidy finding", async () => {
 	const e = env();
 	const dirs = await prepareDirs(e.vaultPath, e.dir);
@@ -78,6 +98,81 @@ test("a private lesson moved into a wider existing note narrows that note, and t
 	fs.chmodSync(path.join(topics, "src.md"), 0o644);
 	await recordLesson(e, { action: "move", topic: "src", title: "Open", toTopic: "wide" });
 	expect(modeOf(path.join(topics, "wide.md"))).toBe(0o600);
+});
+
+// A tidy turn merges two similar lessons of different topics with a replace and a delete; the extension cannot see
+// the text move, so the notes the turn was shown as a pair limit each other.
+const pair = (a: [string, string], b: [string, string]): Finding => ({ kind: "similar", a: { topic: a[0], title: a[1] }, b: { topic: b[0], title: b[1] }, score: 1, rev: "r" });
+
+async function pairedNotes() {
+	const e = env();
+	const topics = path.join(e.dir, "topics");
+	await recordLesson(e, { ...add, topic: "open", title: "X", body: "공개 본문", description: "Open" });
+	await recordLesson(e, { ...add, topic: "secret", title: "Y", body: "비공개 본문", description: "Secret" });
+	await recordLesson(e, { ...add, topic: "solo", title: "Z", body: "혼자 있는 본문", description: "Solo" });
+	fs.chmodSync(path.join(topics, "open.md"), 0o644);
+	fs.chmodSync(path.join(topics, "secret.md"), 0o600);
+	fs.chmodSync(path.join(topics, "solo.md"), 0o644);
+	return { e, topics, file: (t: string) => path.join(topics, `${t}.md`) };
+}
+
+test("a tidy replace that merges a lesson of another topic into a wider note narrows it, before or after the delete", async () => {
+	const { e, file } = await pairedNotes();
+	const sources = MergeSources.of(e.dir, [pair(["open", "X"], ["secret", "Y"])]);
+	const t = { ...e, mergeSources: sources };
+	await recordLesson(t, { action: "replace", topic: "open", title: "X", body: "합친 본문" });
+	expect(modeOf(file("open"))).toBe(0o600);
+	await recordLesson(t, { action: "delete", topic: "secret", title: "Y" });
+	expect(modeOf(file("open"))).toBe(0o600);
+	expect(modeOf(path.join(e.dir, "AUTOLEARN.md"))).toBe(0o600);
+	// Delete first: the source note is gone, the mode taken at the start still applies.
+	const b = await pairedNotes();
+	const s2 = MergeSources.of(b.e.dir, [pair(["open", "X"], ["secret", "Y"])]);
+	await recordLesson({ ...b.e, mergeSources: s2 }, { action: "delete", topic: "secret", title: "Y" });
+	expect(fs.existsSync(b.file("secret"))).toBe(false);
+	await recordLesson({ ...b.e, mergeSources: s2 }, { action: "replace", topic: "open", title: "X", body: "합친 본문" });
+	expect(modeOf(b.file("open"))).toBe(0o600);
+});
+
+test("the pair protection follows a rename, a move and a chain of pairs, and ignores lessons that are not in a pair of two topics", async () => {
+	const { e, topics, file } = await pairedNotes();
+	await recordLesson(e, { ...add, topic: "third", title: "W", body: "셋째 본문", description: "Third" });
+	fs.chmodSync(file("third"), 0o644);
+	// X ⇄ Y and Y ⇄ W form one group, so W is limited by X's and Y's topics although it was never paired with X.
+	const sources = MergeSources.of(e.dir, [pair(["open", "X"], ["secret", "Y"]), pair(["secret", "Y"], ["third", "W"])]);
+	const t = { ...e, mergeSources: sources };
+	// A move of X keeps its entry: the lesson is replaced under the new topic and still limited by Y.
+	await recordLesson(t, { action: "move", topic: "open", title: "X", toTopic: "open/sub", description: "Sub" });
+	expect(modeOf(path.join(topics, "open", "sub.md"))).toBe(0o644);
+	await recordLesson(t, { action: "replace", topic: "open/sub", title: "X", newTitle: "X2", body: "합친 본문" });
+	expect(modeOf(path.join(topics, "open", "sub.md"))).toBe(0o600);
+	// Renamed: the new title is still in the group, so a later replace is limited again (also after a chmod back).
+	fs.chmodSync(path.join(topics, "open", "sub.md"), 0o644);
+	await recordLesson(t, { action: "replace", topic: "open/sub", title: "X2", body: "다시 합침" });
+	expect(modeOf(path.join(topics, "open", "sub.md"))).toBe(0o600);
+	await recordLesson(t, { action: "replace", topic: "third", title: "W", body: "셋째 합침" });
+	expect(modeOf(file("third"))).toBe(0o600);
+	// A lesson that is not in a pair of two topics, a pair inside one topic, and a replace without the table are not limited.
+	await recordLesson(t, { action: "replace", topic: "solo", title: "Z", body: "바꾼 본문" });
+	expect(modeOf(file("solo"))).toBe(0o644);
+	const same = MergeSources.of(e.dir, [pair(["solo", "Z"], ["solo", "Z2"])]);
+	expect(same.limit("solo", "Z")).toBeUndefined();
+	await recordLesson(e, { action: "replace", topic: "secret", title: "Y", body: "표 없이" });
+	expect(modeOf(file("secret"))).toBe(0o600);
+});
+
+test("only a changed lesson is limited, and the merge direction does not matter", async () => {
+	const { e, topics, file } = await pairedNotes();
+	const sources = MergeSources.of(e.dir, [pair(["open", "X"], ["secret", "Y"])]);
+	const t = { ...e, mergeSources: sources };
+	// An unchanged replace writes the note as it is and does not narrow it.
+	await recordLesson(t, { action: "replace", topic: "open", title: "X", body: "공개 본문" });
+	expect(modeOf(file("open"))).toBe(0o644);
+	// The merge happens in the other direction (the private lesson stays, the open one is deleted): still private.
+	await recordLesson(t, { action: "replace", topic: "secret", title: "Y", body: "합친 본문" });
+	await recordLesson(t, { action: "delete", topic: "open", title: "X" });
+	expect(modeOf(file("secret"))).toBe(0o600);
+	expect(fs.existsSync(path.join(topics, "open.md"))).toBe(false);
 });
 
 test("an existing wider archive file is narrowed when a private lesson is archived into it", async () => {

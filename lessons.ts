@@ -1033,6 +1033,8 @@ export interface RecordEnv {
 	keepDate?: boolean;
 	/** The lesson is written by an automated turn, not during the task itself: a capture turn or a tidy turn. Marked in the meta line. */
 	origin?: LessonOrigin;
+	/** Set only for a tidy turn: the lessons it was shown as similar, so a replace that merges text from another topic does not widen the note. */
+	mergeSources?: MergeSources;
 }
 
 export type LessonOrigin = "capture" | "tidy";
@@ -1259,6 +1261,7 @@ export async function recordLesson(env: RecordEnv, input: RecordInput): Promise<
 			let renamed: string | undefined;
 			let removed: Lesson | undefined;
 			let before: Lesson | undefined;
+			let derivedFrom: number | undefined;
 			if (input.action === "add") {
 				if (!exists && !description) throw new Error(`Topic "${topic}" is new; "description" is required to create it.`);
 				if (idx >= 0)
@@ -1282,6 +1285,8 @@ export async function recordLesson(env: RecordEnv, input: RecordInput): Promise<
 					note.lessons[idx] = { title: renamed ?? old.title, meta: replacedMeta(old.meta, env), body: body || old.body };
 					// Keep the text that is overwritten; a replace that changes neither title nor body loses nothing.
 					if (note.lessons[idx].title !== old.title || note.lessons[idx].body !== old.body) before = old;
+					// A changed lesson that a tidy turn saw paired with a lesson of another topic may now hold that lesson's text.
+					if (before) derivedFrom = env.mergeSources?.limit(topic, old.title);
 					verb = "Replaced";
 				} else {
 					[removed] = note.lessons.splice(idx, 1);
@@ -1300,7 +1305,8 @@ export async function recordLesson(env: RecordEnv, input: RecordInput): Promise<
 					? await archiveLesson(dirs, topic, before, when, "고침", noteMode)
 					: undefined;
 			check();
-			await writeOrRemove(dirs.topics, topic, note, content);
+			await writeOrRemove(dirs.topics, topic, note, content, derivedFrom);
+			if (renamed !== undefined && before) env.mergeSources?.renamed(topic, before.title, renamed);
 			return { verb, renamed, bytes: Buffer.byteLength(content), archived };
 		});
 		const indexError = await reindexQuietly(dirs);
@@ -1346,6 +1352,7 @@ async function moveLesson(env: RecordEnv, from: string, title: string, toTopic: 
 				await atomicWrite(dst, destText, lstatStrict(src)?.mode);
 				check();
 				await writeOrRemove(dirs.topics, from, source, serializeNote(source));
+				env.mergeSources?.moved(from, to, lesson.title);
 				return { bytes: Buffer.byteLength(destText), title: lesson.title };
 			}),
 		);
@@ -1364,11 +1371,12 @@ async function moveLesson(env: RecordEnv, from: string, title: string, toTopic: 
  * frontmatter lines besides `description` (tags, aliases, ...). Those stay, so moving or deleting the last lesson
  * never drops them.
  */
-async function writeOrRemove(topics: string, topic: string, note: Note, content: string): Promise<void> {
+async function writeOrRemove(topics: string, topic: string, note: Note, content: string, derivedFrom?: number): Promise<void> {
 	const file = path.join(topics, `${topic}.md`);
-	if (note.lessons.length || note.intro || note.frontExtra.length) {
+	// Blank lines in the frontmatter are layout, not hand-written text.
+	if (note.lessons.length || note.intro || note.frontExtra.some((l) => l.trim())) {
 		await ensureGroup(topics, topic);
-		await atomicWrite(file, content);
+		await atomicWrite(file, content, derivedFrom);
 	} else {
 		await fsp.rm(file, { force: true });
 		await pruneGroup(topics, topic);
@@ -2075,6 +2083,93 @@ export type Finding =
 
 const refKey = (r: Ref) => `${r.topic}›${r.title}`;
 
+/**
+ * The lessons a tidy turn was shown as similar, grouped by the pairs that connect them (A›x ⇄ B›y and B›y ⇄ C›z
+ * make one group), each with the permission bits of its topic note when the turn started. A `replace` that
+ * merges a lesson of another topic into this one cannot be seen by the extension; so a changed lesson of a group
+ * that spans topics is written with at most the bits that the group's other topics had at the start (and have now).
+ * Moves and renames update the entries, and a deleted lesson keeps its entry, so the protection holds wherever the
+ * merge happens and in whatever order the turn replaces and deletes. A lesson outside every cross-topic group is not limited.
+ */
+export class MergeSources {
+	private groups: { topic: string; title: string; mode: number }[][] = [];
+	private readonly dir: string;
+	private constructor(dir: string) {
+		this.dir = dir;
+	}
+
+	/** Group the lessons of the similar findings; reads the permission bits of their topic notes (an error other than a missing file is thrown). */
+	static of(dir: string, findings: readonly Finding[]): MergeSources {
+		const out = new MergeSources(dir);
+		const parent = new Map<string, string>();
+		const refs = new Map<string, Ref>();
+		const root = (k: string): string => {
+			let r = k;
+			while (parent.get(r) !== r) r = parent.get(r)!;
+			parent.set(k, r);
+			return r;
+		};
+		for (const f of findings) {
+			if (f.kind !== "similar") continue;
+			const ka = refKey({ topic: f.a.topic, title: f.a.title.toLowerCase() });
+			const kb = refKey({ topic: f.b.topic, title: f.b.title.toLowerCase() });
+			for (const [k, r] of [[ka, f.a], [kb, f.b]] as const) {
+				if (!parent.has(k)) parent.set(k, k);
+				refs.set(k, r);
+			}
+			parent.set(root(ka), root(kb));
+		}
+		const byRoot = new Map<string, Ref[]>();
+		for (const k of parent.keys()) byRoot.set(root(k), [...(byRoot.get(root(k)) ?? []), refs.get(k)!]);
+		const modes = new Map<string, number>();
+		for (const members of byRoot.values()) {
+			if (new Set(members.map((m) => m.topic)).size < 2) continue;
+			out.groups.push(
+				members.map((m) => {
+					if (!modes.has(m.topic)) modes.set(m.topic, out.modeOf(m.topic));
+					return { topic: m.topic, title: m.title, mode: modes.get(m.topic)! };
+				}),
+			);
+		}
+		return out;
+	}
+
+	private modeOf(topic: string, strict = true): number {
+		const file = path.join(this.dir, "topics", `${topic}.md`);
+		const st = strict ? lstatStrict(file) : lstatQuiet(file);
+		return st ? st.mode & 0o777 : 0o777;
+	}
+
+	private find(topic: string, title: string) {
+		for (const g of this.groups) {
+			const m = g.find((x) => x.topic === topic && sameTitle(x.title, title));
+			if (m) return { group: g, member: m };
+		}
+		return undefined;
+	}
+
+	/** Permission bits the lesson `topic › title` may be written with, or undefined when it has no partner in another topic. */
+	limit(topic: string, title: string): number | undefined {
+		const hit = this.find(topic, title);
+		if (!hit) return undefined;
+		const others = hit.group.filter((m) => m.topic !== topic);
+		if (!others.length) return undefined;
+		return others.reduce((bits, m) => bits & m.mode & this.modeOf(m.topic, false), 0o777);
+	}
+
+	/** The lesson now lives in another topic. */
+	moved(from: string, to: string, title: string): void {
+		const hit = this.find(from, title);
+		if (hit) hit.member.topic = to;
+	}
+
+	/** The lesson has another title now. */
+	renamed(topic: string, title: string, newTitle: string): void {
+		const hit = this.find(topic, title);
+		if (hit) hit.member.title = newTitle;
+	}
+}
+
 /** Short hash of two lessons' text, independent of their order. */
 function pairRev(a: { topic: string; lesson: Lesson }, b: { topic: string; lesson: Lesson }): string {
 	const text = [a, b]
@@ -2685,6 +2780,21 @@ export async function abandonTidy(dirs: Dirs, id: string, now = new Date()): Pro
 		if (!cur || cur.id !== id) return false;
 		delete raw.running;
 		raw.failedAt = now.toISOString();
+		done = true;
+	});
+	return done;
+}
+
+/**
+ * The run `id` was called off before its turn began (the agent got busy while the claim was being written):
+ * drop its claim and nothing else, so no failure is recorded and the findings are not held back. False when the claim is not this run's.
+ */
+export async function withdrawTidy(dirs: Dirs, id: string): Promise<boolean> {
+	let done = false;
+	await updateTidyFile(dirs, (raw) => {
+		const cur = parseTidyClaim(raw.running);
+		if (!cur || cur.id !== id) return false;
+		delete raw.running;
 		done = true;
 	});
 	return done;

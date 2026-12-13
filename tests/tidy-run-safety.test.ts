@@ -86,8 +86,10 @@ function fakePi(flags: Record<string, unknown>, agentDir: string, cwd = agentDir
 		setThinkingLevel: () => {},
 	};
 	let aborted = 0;
+	/** Answers of the next `ctx.isIdle()` calls; once used up the agent is idle. */
+	const idle: boolean[] = [];
 	const ctx: any = {
-		cwd, hasUI: true, ui: { notify: (m: string) => void notes.push(m) }, isIdle: () => true, abort: () => void aborted++,
+		cwd, hasUI: true, ui: { notify: (m: string) => void notes.push(m) }, isIdle: () => (idle.length ? idle.shift()! : true), abort: () => void aborted++,
 		model: { provider: "anthropic", id: "claude-sonnet-4-5" },
 		modelRegistry: { find: (provider: string, id: string) => ({ provider, id }), getAvailable: () => [{ provider: "anthropic", id: "claude-sonnet-4-5" }] },
 	};
@@ -98,7 +100,7 @@ function fakePi(flags: Record<string, unknown>, agentDir: string, cwd = agentDir
 	};
 	autolearn(pi as any);
 	const command = (args: string) => commands.get("autolearn").handler(args, ctx);
-	return { emit, tools, command, sent, notes, active: () => active, aborted: () => aborted, connects: () => connects };
+	return { emit, tools, command, sent, notes, idle, active: () => active, aborted: () => aborted, connects: () => connects };
 }
 
 const until = async (cond: () => boolean) => {
@@ -328,8 +330,8 @@ test("the timer's run does not start while a session's tidy is running, and says
 
 // ---------------------------------------------------------------- tidy turns inside a session
 
-async function session(name: string) {
-	const e = await env(name, {}, false);
+async function session(name: string, config: Record<string, unknown> = {}) {
+	const e = await env(name, config, false);
 	fs.mkdirSync(e.cwd, { recursive: true });
 	const f = fakePi({}, e.agentDir, e.cwd);
 	await f.emit("session_start");
@@ -414,4 +416,107 @@ test("exiting a session during its tidy turn gives the findings back", async () 
 	await f.emit("session_shutdown", { reason: "quit" });
 	expect(readTidyClaim(e.dir)).toBeUndefined();
 	expect(readTidyState(e.dir)).toBeUndefined();
+});
+
+// ---------------------------------------------------------------- a tidy start that is called off, and one right after another
+
+test("a manual tidy called off because the agent got busy leaves no failure and no wait", async () => {
+	const { e, f } = await session("withdraw-manual");
+	// Idle at the first check, busy once the claim has been written.
+	f.idle.push(true, false);
+	await f.command("tidy");
+	expect(f.sent).toHaveLength(0);
+	expect(f.notes.join("\n")).toContain("작업 중입니다");
+	expect(readTidyClaim(e.dir)).toBeUndefined();
+	expect(readTidyFile(e.dir).failedAt).toBeUndefined();
+	expect(autoTidyWait(readTidyFile(e.dir))).toBeUndefined();
+	// The request can be repeated at once.
+	await f.command("tidy");
+	expect(f.sent).toHaveLength(1);
+});
+
+test("an automatic tidy called off because a capture turn began is tried again at the next settle, not an hour later", async () => {
+	const { e, f } = await session("withdraw-auto", { autoContinue: true, minToolCalls: 1 });
+	const settle = { entries: [], continue: false, outcome: "completed" };
+	const first = f.emit("agent_before_settle", settle);
+	for (let i = 0; i < 4; i++) await Promise.resolve();
+	// While the first check reads the vault and writes its claim, a capture turn is requested.
+	await f.emit("tool_execution_end");
+	expect(((await f.emit("agent_before_settle", settle)) as any).continue).toBe(true);
+	expect(await first).toBeUndefined();
+	expect(readTidyClaim(e.dir)).toBeUndefined();
+	expect(readTidyFile(e.dir).failedAt).toBeUndefined();
+	await f.emit("message_end", stop);
+	await f.emit("agent_settled", { aborted: false });
+	const next = (await f.emit("agent_before_settle", settle)) as any;
+	expect(next?.continue).toBe(true);
+	expect(readTidyClaim(e.dir)).toMatchObject({ kind: "auto" });
+});
+
+test("a request right after a tidy turn ended sees the confirmed state, for a success and for a failure", async () => {
+	const { e, f } = await session("settle-race");
+	await f.command("tidy");
+	expect(f.sent).toHaveLength(1);
+	await f.emit("message_end", stop);
+	await f.emit("agent_settled", { aborted: false });
+	// No waiting for the confirmation write: the pair counts as reviewed, so no second turn starts.
+	await f.command("tidy");
+	expect(f.sent).toHaveLength(1);
+	expect(f.notes.join("\n")).toContain("정리할 교훈이 없습니다");
+	expect(readTidyState(e.dir)!.reviewed).toHaveLength(1);
+
+	// A failure is dropped before the next request is judged: a manual request runs at once, and the failure stays recorded.
+	const { e: e2, f: g } = await session("settle-race-failed");
+	await g.command("tidy");
+	await g.emit("message_end", failed);
+	await g.emit("agent_settled", { aborted: false });
+	await g.command("tidy");
+	expect(g.sent).toHaveLength(2);
+	expect(readTidyFile(e2.dir).failedAt).toBeDefined();
+});
+
+// ---------------------------------------------------------------- merging between topics inside a tidy turn
+
+/** Two topics with the same lesson, the second one private. */
+async function twoTopics(name: string, withSchedule: boolean) {
+	const e = await env(name, {}, withSchedule);
+	const topics = path.join(e.dir, "topics");
+	fs.writeFileSync(path.join(topics, "a.md"), serializeNote(mk("a", [signing(1)])));
+	fs.writeFileSync(path.join(topics, "b.md"), serializeNote(mk("b", [signing(2)])));
+	fs.chmodSync(path.join(topics, "a.md"), 0o644);
+	fs.chmodSync(path.join(topics, "b.md"), 0o600);
+	const old = new Date(Date.now() - 3600_000);
+	for (const f of ["a.md", "b.md"]) fs.utimesSync(path.join(topics, f), old, old);
+	fs.mkdirSync(e.cwd, { recursive: true });
+	return { e, mode: (t: string) => fs.statSync(path.join(topics, `${t}.md`)).mode & 0o777 };
+}
+const merge = (title: string) => ({ action: "replace", topic: "a", title, body: "새 워크트리의 첫 실기기 설치는 서명이 늦어 실패하므로 같은 명령을 다시 실행한다." });
+
+test("a session's tidy turn narrows the note that takes in a lesson of another topic, and only during the turn", async () => {
+	const { e, mode } = await twoTopics("merge-session", false);
+	const f = fakePi({}, e.agentDir, e.cwd);
+	await f.emit("session_start");
+	const record = f.tools.get("lesson_record");
+	await f.command("tidy");
+	expect(f.sent).toHaveLength(1);
+	await record.execute("1", merge(signing(1).title));
+	expect(mode("a")).toBe(0o600);
+	await f.emit("message_end", stop);
+	await f.emit("agent_settled", { aborted: false });
+	await until(() => !!readTidyState(e.dir));
+	// After the turn the same call is an ordinary replace: the note keeps the mode it has.
+	fs.chmodSync(path.join(e.dir, "topics", "a.md"), 0o644);
+	await record.execute("2", merge(signing(1).title));
+	expect(mode("a")).toBe(0o644);
+});
+
+test("a scheduled tidy run narrows the note that takes in a lesson of another topic", async () => {
+	const { e, mode } = await twoTopics("merge-scheduled", true);
+	const f = fakePi({ "autolearn-tidy": e.dir }, e.agentDir);
+	await f.emit("session_start");
+	expect(((await f.emit("input", TRIGGER)) as any).action).toBe("transform");
+	await f.tools.get("lesson_record").execute("1", merge(signing(1).title));
+	expect(mode("a")).toBe(0o600);
+	await f.emit("message_end", stop);
+	await f.emit("agent_settled", { aborted: false });
 });
