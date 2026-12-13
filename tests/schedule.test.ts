@@ -380,8 +380,8 @@ test("timer run: tidies the owner's folder once, records the result, and skips w
 	const runs = parseRuns(readTidyFile(dirs.dir).runs);
 	expect(runs).toHaveLength(1);
 	expect(runs[0]).toMatchObject({ host: "server", status: "ok", findings: 1, changes: { replace: 1, delete: 1 } });
-	// The replaced lesson keeps its date: a tidy run learns nothing new.
-	expect(fs.readFileSync(path.join(dir, "topics", "a.md"), "utf8")).toContain("*2026-11-30 · app · server*\n\n합친 본문");
+	// The replaced lesson keeps its date (a tidy run learns nothing new) and is marked as written by a tidy turn.
+	expect(fs.readFileSync(path.join(dir, "topics", "a.md"), "utf8")).toContain("*2026-11-30 · app · server · 자동 정리*\n\n합친 본문");
 
 	// Later firings the same day do nothing and record nothing.
 	const again = fakePi({ "autolearn-tidy": dir }, agentDir);

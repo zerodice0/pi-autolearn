@@ -4,6 +4,7 @@
  * access happens here; `search-probe.ts` does the I/O.
  */
 import { searchTopic } from "../lessons.ts";
+import { REDACTED, redact } from "../secrets.ts";
 
 // ---------------------------------------------------------------- types
 
@@ -165,37 +166,7 @@ function toTurn(entry: Json): Turn | undefined {
 
 // ---------------------------------------------------------------- redaction
 
-export const REDACTED = "[REDACTED]";
-
-const KEY_NAMES = "(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|authorization|credential|private[_-]?key)";
-const SECRET_PATTERNS: [RegExp, string][] = [
-	[/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, REDACTED],
-	[/\bBearer\s+[A-Za-z0-9._~+\/=-]{8,}/gi, `Bearer ${REDACTED}`],
-	[/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}/g, REDACTED],
-	[/\bgh[pousr]_[A-Za-z0-9]{20,}/g, REDACTED],
-	[/\bgithub_pat_[A-Za-z0-9_]{20,}/g, REDACTED],
-	[/\bxox[abprs]-[A-Za-z0-9-]{10,}/g, REDACTED],
-	[/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, REDACTED],
-	[/\bAIza[0-9A-Za-z_-]{30,}/g, REDACTED],
-	[/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, REDACTED],
-	// user:password@ in a URL
-	[/(:\/\/[^\s\/:@"'\\]+:)[^\s\/@"'\\]+@/g, `$1${REDACTED}@`],
-	// name=value, name: value, "name":"value" (also with escaped quotes) for a name that says it is a secret
-	[new RegExp(`(${KEY_NAMES}[\\w-]*(?:\\\\*["'])?\\s*[:=]\\s*(?:\\\\*["'])?)[^\\s"'\\\\,;&]{6,}`, "gi"), `$1${REDACTED}`],
-	// a long unbroken run of letters and digits that mixes both is most likely a key or hash
-	[/\b(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{32,}\b/g, REDACTED],
-];
-
-/**
- * A conservative mask for text that may carry a credential: well-known token shapes, private key blocks, Bearer
- * tokens, URL passwords, values after secret-sounding names and long letter-and-digit runs. It is a best effort,
- * not a guarantee: the collected files must still be treated as private.
- */
-export function redact(text: string): string {
-	let out = text;
-	for (const [re, to] of SECRET_PATTERNS) out = out.replace(re, to);
-	return out;
-}
+export { REDACTED, redact };
 
 function safeJson(v: unknown): string {
 	try {
