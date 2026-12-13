@@ -10,13 +10,15 @@ import { fileURLToPath } from "node:url";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
-	auditLessons,
+	auditLessonsAsync,
+	closestPairsAsync,
+	NeighborCache,
+	WordPairCache,
 	buildPromptBlock,
 	checkDirs,
 	abandonTidy,
 	autoTidyWait,
 	claimLive,
-	closestPairs,
 	TIDY_LEASE_MS,
 	type TidyClaim,
 	finishTidy,
@@ -202,6 +204,19 @@ export default function autolearn(pi: ExtensionAPI) {
 	watchUpdates(pi, "pi-autolearn");
 	const configPath = () => path.join(getAgentDir(), "autolearn.json");
 	const cache = new TopicCache();
+	/** Closest-lesson tables of the last few vaults tidied here, so the next audit compares only what changed. At most a few, the oldest dropped first. */
+	const neighborCaches = new Map<string, NeighborCache>();
+	const neighborsFor = (dir: string): NeighborCache => {
+		let c = neighborCaches.get(dir);
+		if (c) neighborCaches.delete(dir);
+		else c = new NeighborCache();
+		neighborCaches.set(dir, c);
+		for (const k of neighborCaches.keys()) {
+			if (neighborCaches.size <= 3) break;
+			neighborCaches.delete(k);
+		}
+		return c;
+	};
 	let cfg: Config = parseConfig({});
 	let root = process.cwd();
 	let state: State = { kind: "off", ruled: false, reason: "세션이 시작되지 않음" };
@@ -542,11 +557,12 @@ export default function autolearn(pi: ExtensionAPI) {
 		const tidy = readTidyState(f.dir);
 		const tv = await tidyVectors(f.dir, notes, { embedding: () => connectEmbedding(pi), wait: true, blocked: blockedFor(f.dir) });
 		log("vectors" in tv ? "비슷한 쌍: 단어와 의미(임베딩)로 찾음" : `비슷한 쌍: 단어로만 찾음 (${tv.reason})`);
-		const all = auditLessons(notes, now, {
+		const all = await auditLessonsAsync(notes, now, {
 			maxPairs: depth.maxPairs,
 			score: depth.score,
 			vectors: "vectors" in tv ? tv.vectors : undefined,
 			reviewed: new Set(tidy?.reviewed),
+			neighbors: neighborsFor(f.dir),
 		});
 		const findings = pendingFindings(all, tidy);
 		// What the file says when the lock is held, not what was read before the model-side work above.
@@ -907,6 +923,7 @@ export default function autolearn(pi: ExtensionAPI) {
 	};
 	pi.on("session_shutdown", async () => {
 		generation++;
+		neighborCaches.clear();
 		await finishHeadless("실행이 끝나기 전에 pi가 종료됨");
 		// A tidy turn cut off by the exit is not a success: its findings must come back.
 		await settleTidy(false);
@@ -1137,7 +1154,7 @@ export default function autolearn(pi: ExtensionAPI) {
 			const notes = readNotes(read);
 			const tv = await tidyVectors(read, notes, { embedding: () => connectEmbedding(pi), wait: false, child, blocked: blockedFor(read) });
 			const reviewed = new Set(state?.reviewed);
-			const all = auditLessons(notes, new Date(), { vectors: "vectors" in tv ? tv.vectors : undefined, reviewed });
+			const all = await auditLessonsAsync(notes, new Date(), { vectors: "vectors" in tv ? tv.vectors : undefined, reviewed, neighbors: neighborsFor(read) });
 			// A tidy run on request also shows big notes and small topics it showed before, but not reviewed pairs.
 			const findings = force ? all.filter((f) => f.kind !== "similar" || !reviewed.has(findingKey(f))) : pendingFindings(all, state);
 			if (!findings.length) return undefined;
@@ -1238,16 +1255,21 @@ export default function autolearn(pi: ExtensionAPI) {
 		const read = s && checkDirs(s.vaultPath, s.dir)?.dir;
 		return s && read ? { vault: s.vault, vaultPath: s.vaultPath, folder: s.folder, dir: read } : undefined;
 	};
-	const pendingByDepth = (dir: string): Record<Depth, number> => {
+	const pendingByDepth = async (dir: string): Promise<Record<Depth, number>> => {
 		const notes = readNotes(dir);
 		const state = readTidyState(dir);
 		const reviewed = new Set(state?.reviewed);
 		// Counts from cached vectors only: the wizard must not wait for the server.
 		const vectors = blockedFor(dir)() ? undefined : cachedTidyVectors(dir, notes, connectEmbedding(pi)?.status().info);
-		const meaningPairs = vectors ? closestPairs(vectors) : undefined;
-		return Object.fromEntries(
-			DEPTH_NAMES.map((d) => [d, pendingFindings(auditLessons(notes, new Date(), { maxPairs: DEPTHS[d].maxPairs, score: DEPTHS[d].score, meaningPairs, reviewed }), state).length]),
-		) as Record<Depth, number>;
+		const meaningPairs = vectors ? await closestPairsAsync(vectors, undefined, neighborsFor(dir)) : undefined;
+		// The three depths audit the same lessons: the word pairs are found once.
+		const words = new WordPairCache();
+		const counts: Partial<Record<Depth, number>> = {};
+		for (const d of DEPTH_NAMES) {
+			const found = await auditLessonsAsync(notes, new Date(), { maxPairs: DEPTHS[d].maxPairs, score: DEPTHS[d].score, meaningPairs, reviewed, words });
+			counts[d] = pendingFindings(found, state).length;
+		}
+		return counts as Record<Depth, number>;
 	};
 	const saveSchedule = async (f: Folder, sc: Omit<Schedule, "updated" | "updatedBy">) => {
 		// Save only what reads back: other hosts drop settings that do not parse.

@@ -307,6 +307,12 @@ test("wizard: steps forward with defaults, goes back, rejects a bad time and ret
 	const second = await scheduleWizard(ui, w);
 	expect(second).toMatchObject({ dir: "/w", schedule: { owner: "laptop", time: "04:00", model: "openai/small", depth: "light" } });
 	expect(second!.schedule).not.toHaveProperty("fallback");
+	// The depth step also takes counts that arrive later (they are computed in slices).
+	answers.push((o) => o[0], (o) => o[0], (o) => o[0], (o) => o[0], (o) => o[0], pick("openai/small"), (o) => o[0], (o) => o[0], (o) => o[0], "저장");
+	let asked = "";
+	const late = await scheduleWizard({ ...ui, select: async (t: string, o: string[]) => { if (t.startsWith("(6/7) 정리 깊이")) asked = o.join("\n"); return ui.select(t, o); } }, { ...w, pending: async () => ({ light: 1, normal: 2, deep: 3 }) });
+	expect(late).toMatchObject({ dir: "/w", schedule: { depth: "light" } });
+	expect(asked).toContain("지금 후보 3건");
 	answers.push(pick("work/learn"), undefined as any);
 	expect(await scheduleWizard(ui, w)).toBeUndefined();
 });

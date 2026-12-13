@@ -92,12 +92,37 @@ function readCacheFile(file: string): CacheFile | undefined {
 	}
 }
 
+/** Decoded vectors of the last few cache files, so a search does not decode the same file again. */
+const decoded = new Map<string, { stamp: string; model: string; dim: number; docFormat: string; vectors: Map<string, Float32Array> }>();
+const DECODED_MAX = 3;
+/** A file written this recently is not kept decoded: a rewrite in the same clock tick could keep its stamp. */
+const DECODED_SETTLE_MS = 2000;
+
+const stampOf = (file: string): { stamp: string; settled: boolean } | undefined => {
+	try {
+		const st = fs.statSync(file, { bigint: true });
+		return { stamp: `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`, settled: Date.now() - Number(st.ctimeNs / 1_000_000n) > DECODED_SETTLE_MS };
+	} catch {
+		return undefined;
+	}
+};
+
 /**
  * The cached vectors by key. A cache written for another model, dimension or document format is
  * dropped (deleted unless `readOnly`), so nothing built with the old setup is ever compared with a new query.
+ * The map is the caller's own; the vectors in it are shared and must not be changed.
  */
 export function readVectorCache(dir: string, info: EmbeddingInfo, readOnly = false): Map<string, Float32Array> {
 	const file = cacheFile(dir);
+	const seen = stampOf(file);
+	const hit = decoded.get(file);
+	if (hit && seen?.stamp === hit.stamp) {
+		if (hit.model === info.model && hit.dim === info.dim && hit.docFormat === info.docFormat) {
+			decoded.delete(file);
+			decoded.set(file, hit);
+			return new Map(hit.vectors);
+		}
+	} else if (hit) decoded.delete(file);
 	const c = readCacheFile(file);
 	const out = new Map<string, Float32Array>();
 	if (!c) return out;
@@ -108,6 +133,15 @@ export function readVectorCache(dir: string, info: EmbeddingInfo, readOnly = fal
 	for (const [k, v] of Object.entries(c.vectors)) {
 		const vec = typeof v === "string" ? fromB64(v, info.dim) : undefined;
 		if (vec) out.set(k, vec);
+	}
+	// The stamp was taken before the read: a file replaced meanwhile only makes the next call read again.
+	if (seen?.settled) {
+		decoded.delete(file);
+		decoded.set(file, { stamp: seen.stamp, model: info.model, dim: info.dim, docFormat: info.docFormat, vectors: new Map(out) });
+		for (const k of decoded.keys()) {
+			if (decoded.size <= DECODED_MAX) break;
+			decoded.delete(k);
+		}
 	}
 	return out;
 }

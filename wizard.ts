@@ -41,7 +41,7 @@ export interface WizardInput {
 	models: { id: string; reasoning: boolean }[];
 	currentModel?: string;
 	/** Findings a run at each depth would show now. */
-	pending(dir: string): Record<Depth, number>;
+	pending(dir: string): Record<Depth, number> | Promise<Record<Depth, number>>;
 }
 
 export type WizardResult = { dir: string; schedule: Omit<Schedule, "updated" | "updatedBy"> };
@@ -257,7 +257,7 @@ export async function scheduleWizard(ui: WizardUI, w: WizardInput): Promise<Wiza
 		},
 		// 6. Depth.
 		async () => {
-			const pending = w.pending(v.dir!);
+			const pending = await w.pending(v.dir!);
 			const cur = v.depth ?? prior?.depth ?? DEFAULT_DEPTH;
 			const labels = DEPTH_NAMES.map((d) => {
 				const n = pending[d];

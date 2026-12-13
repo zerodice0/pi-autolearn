@@ -809,6 +809,11 @@ async function atomicWrite(file: string, content: string, derivedFrom?: number):
  * (a hard link could expose a file from outside the lessons folder). Returns undefined if absent.
  */
 export function readRegularFile(file: string): string | undefined {
+	return withRegularFile(file, (fd) => fs.readFileSync(fd, "utf8"));
+}
+
+/** Open `file` as `readRegularFile` does (same refusals) and hand its descriptor and stat to `use`; undefined if absent. */
+function withRegularFile<T>(file: string, use: (fd: number, st: fs.BigIntStats) => T): T | undefined {
 	let fd: number;
 	try {
 		fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
@@ -818,10 +823,10 @@ export function readRegularFile(file: string): string | undefined {
 		throw e;
 	}
 	try {
-		const st = fs.fstatSync(fd);
+		const st = fs.fstatSync(fd, { bigint: true });
 		if (!st.isFile()) throw new Error(`${file} is not a regular file; refusing to use it.`);
-		if (st.nlink > 1) throw new Error(`${file} has ${st.nlink} hard links; refusing to use it.`);
-		return fs.readFileSync(fd, "utf8");
+		if (st.nlink > 1n) throw new Error(`${file} has ${st.nlink} hard links; refusing to use it.`);
+		return use(fd, st);
 	} finally {
 		fs.closeSync(fd);
 	}
@@ -888,17 +893,75 @@ function topicFiles(topicsDir: string): string[] {
 	return out.sort();
 }
 
+const cloneNote = (n: Note): Note => ({ ...n, frontExtra: [...n.frontExtra], lessons: n.lessons.map((l) => ({ ...l })) });
+
+/** Parsed notes kept between reads, by file: a note whose file is unchanged is not read and parsed again. */
+const noteCache = new Map<string, { stamp: string; bytes: number; note: Note }>();
+let noteCacheBytes = 0;
+/** What the parse cache may hold in file bytes; the oldest entries go first, so a long-lived session stays bounded. */
+const NOTE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+/** A file changed this recently is not cached: a second edit in the same clock tick would keep its stamp. */
+const NOTE_CACHE_SETTLE_MS = 2000;
+
+/** File bytes behind the parses the cache holds now (for tests and diagnosis). */
+export const noteCacheBytesHeld = () => noteCacheBytes;
+
+function dropCachedNote(file: string): void {
+	const old = noteCache.get(file);
+	if (!old) return;
+	noteCache.delete(file);
+	noteCacheBytes -= old.bytes;
+}
+
+/**
+ * `parseNote` of a regular file under the same refusals as `readRegularFile`. The file is opened and
+ * checked every time; only the read and the parse are skipped, when its identity, size and change times
+ * match the cached parse. The caller gets its own copy, so editing it cannot touch the cache.
+ */
+function readNoteCached(file: string, topic: string): Note | undefined {
+	return withRegularFile(file, (fd, st) => {
+		const stamp = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+		const hit = noteCache.get(file);
+		if (hit?.stamp === stamp) {
+			noteCache.delete(file);
+			noteCache.set(file, hit);
+			return cloneNote(hit.note);
+		}
+		const note = parseNote(fs.readFileSync(fd, "utf8"), topic);
+		dropCachedNote(file);
+		const bytes = Number(st.size);
+		if (Date.now() - Number(st.ctimeNs / 1_000_000n) > NOTE_CACHE_SETTLE_MS && bytes <= NOTE_CACHE_MAX_BYTES / 4) {
+			noteCache.set(file, { stamp, bytes, note });
+			noteCacheBytes += bytes;
+			for (const [k, v] of noteCache) {
+				if (noteCacheBytes <= NOTE_CACHE_MAX_BYTES) break;
+				noteCache.delete(k);
+				noteCacheBytes -= v.bytes;
+			}
+			return cloneNote(note);
+		}
+		return note;
+	});
+}
+
 /** Parse the notes in `<dir>/topics` (dir should come from checkDirs/prepareDirs). Unsafe files are skipped. */
 export function readNotes(dir: string, topic?: string): Note[] {
 	const topicsDir = topicsDirOf(dir);
 	if (!topicsDir) return [];
-	return topicFiles(topicsDir)
+	const names = topicFiles(topicsDir);
+	if (!topic) {
+		// Notes that are gone from this folder no longer need their parse.
+		const present = new Set(names.map((f) => path.join(topicsDir, f)));
+		const prefix = `${topicsDir}${path.sep}`;
+		for (const k of [...noteCache.keys()]) if (k.startsWith(prefix) && !present.has(k)) dropCachedNote(k);
+	}
+	return names
 		// A group name also selects every note in that group directory.
 		.filter((f) => !topic || f === `${topic}.md` || f.startsWith(`${topic}/`))
 		.flatMap((f) => {
 			try {
-				const text = readRegularFile(path.join(topicsDir, f));
-				return text === undefined ? [] : [parseNote(text, f.slice(0, -3))];
+				const note = readNoteCached(path.join(topicsDir, f), f.slice(0, -3));
+				return note === undefined ? [] : [note];
 			} catch {
 				return [];
 			}
@@ -1870,8 +1933,8 @@ export class SimilarityModel {
 	private readonly norms: number[];
 	private readonly titles: Set<string>[];
 
-	constructor(lessons: { title: string; body: string }[]) {
-		this.tokens = lessons.map((l) => lessonTokens(`${l.title}\n${l.body}`));
+	constructor(lessons: { title: string; body: string }[], parts?: { tokens: Set<string>[]; titles: Set<string>[] }) {
+		this.tokens = parts?.tokens ?? lessons.map((l) => lessonTokens(`${l.title}\n${l.body}`));
 		const df = new Map<string, number>();
 		for (const set of this.tokens) for (const t of set) df.set(t, (df.get(t) ?? 0) + 1);
 		const n = lessons.length;
@@ -1881,7 +1944,19 @@ export class SimilarityModel {
 			for (const t of set) sum += this.weights.get(t)!;
 			return Math.sqrt(sum);
 		});
-		this.titles = lessons.map((l) => bigrams(l.title));
+		this.titles = parts?.titles ?? lessons.map((l) => bigrams(l.title));
+	}
+
+	/** `new SimilarityModel(lessons)`, yielding every few lessons while their words are read, so a caller can give the event loop a turn. */
+	static *build(lessons: { title: string; body: string }[]): Generator<void, SimilarityModel, void> {
+		const tokens: Set<string>[] = [];
+		const titles: Set<string>[] = [];
+		for (let i = 0; i < lessons.length; i++) {
+			tokens.push(lessonTokens(`${lessons[i].title}\n${lessons[i].body}`));
+			titles.push(bigrams(lessons[i].title));
+			if (i % 128 === 127) yield;
+		}
+		return new SimilarityModel(lessons, { tokens, titles });
 	}
 
 	/** Word score of lessons `i` and `j`, from 0 (nothing shared) to 1. */
@@ -1891,6 +1966,69 @@ export class SimilarityModel {
 		for (const t of small) if (large.has(t)) dot += this.weights.get(t)!;
 		const norm = this.norms[i] * this.norms[j];
 		return norm ? dot / norm : 0;
+	}
+
+	/**
+	 * Every pair `i < j` (in order of `i`, then `j`) whose word score is at least `floor`, with the same
+	 * score `score(i, j)` gives. Pairs sharing no word are never looked at: the words of every lesson
+	 * are indexed and only pairs that meet in a word's list get a sum, which is then rechecked exactly.
+	 * A generator that yields after each lesson, so a caller can give the event loop a turn.
+	 */
+	*scoredPairs(floor: number): Generator<void, { i: number; j: number; score: number }[], void> {
+		const n = this.tokens.length;
+		const out: { i: number; j: number; score: number }[] = [];
+		if (!(floor > 0)) {
+			// Every pair qualifies, even those sharing nothing: there is no index to speed that up.
+			for (let i = 0; i < n; i++) {
+				for (let j = i + 1; j < n; j++) {
+					const score = this.score(i, j);
+					if (score >= floor) out.push({ i, j, score });
+				}
+				yield;
+			}
+			return out;
+		}
+		const ids = new Map<string, number>();
+		const weight: number[] = [];
+		const lists: number[][] = [];
+		const rows: number[][] = [];
+		for (let i = 0; i < n; i++) {
+			const row: number[] = [];
+			for (const t of this.tokens[i]) {
+				let id = ids.get(t);
+				if (id === undefined) {
+					id = lists.length;
+					ids.set(t, id);
+					weight.push(this.weights.get(t)!);
+					lists.push([]);
+				}
+				lists[id].push(i);
+				row.push(id);
+			}
+			rows.push(row);
+			if (i % 256 === 255) yield;
+		}
+		// `seen[id]`: lessons of the word's list already handled as `i`, so the list from there on holds the `j` after `i`.
+		const seen = new Int32Array(lists.length);
+		const sum = new Float64Array(n);
+		for (let i = 0; i < n; i++) {
+			for (const id of rows[i]) {
+				const list = lists[id];
+				const w = weight[id];
+				for (let k = ++seen[id]; k < list.length; k++) sum[list[k]] += w;
+			}
+			for (let j = i + 1; j < n; j++) {
+				const dot = sum[j];
+				if (dot === 0) continue;
+				sum[j] = 0;
+				// The sum above adds in another order than `score`: a margin keeps rounding from dropping a pair.
+				if (dot / (this.norms[i] * this.norms[j]) < floor - 1e-9) continue;
+				const score = this.score(i, j);
+				if (score >= floor) out.push({ i, j, score });
+			}
+			yield;
+		}
+		return out;
 	}
 
 	/** The word score when lessons `i` and `j` are similar, otherwise undefined. */
@@ -1969,6 +2107,21 @@ export interface AuditOptions {
 	reviewed?: ReadonlySet<string>;
 	/** `closestPairs(vectors)` computed once by a caller that audits the same lessons several times; replaces `vectors`. */
 	meaningPairs?: { i: number; j: number; cos: number }[];
+	/** Remembers the closest lesson of each vector between audits, so an audit after a few edits compares only the vectors that changed. */
+	neighbors?: NeighborCache;
+	/**
+	 * Word pairs shared by audits of the very same lessons (the same `Lesson` objects) at different depths:
+	 * the first audit fills it, later ones with the same lessons only filter what it holds.
+	 */
+	words?: WordPairCache;
+}
+
+/** Word pairs of one set of lessons, see `AuditOptions.words`. */
+export class WordPairCache {
+	/** @internal */ lessons: Lesson[] = [];
+	/** @internal */ floor = Infinity;
+	/** @internal */ model?: SimilarityModel;
+	/** @internal */ pairs: { i: number; j: number; score: number }[] = [];
 }
 
 /**
@@ -1980,48 +2133,281 @@ export interface AuditOptions {
  */
 export const MEANING_PAIR_COS = 0.88;
 
-/** Pairs (i < j) whose lessons are each other's closest by cosine, at or above `min`. */
-export function closestPairs(vectors: ArrayLike<number>[], min = MEANING_PAIR_COS): { i: number; j: number; cos: number }[] {
-	const unit = vectors.map((v) => {
-		let s = 0;
-		for (let k = 0; k < v.length; k++) s += v[k] * v[k];
-		const n = Math.sqrt(s) || 1;
-		return Float32Array.from(v, (x) => x / n);
-	});
-	const best = unit.map(() => ({ j: -1, cos: -Infinity }));
-	for (let i = 0; i < unit.length; i++)
-		for (let j = i + 1; j < unit.length; j++) {
-			const a = unit[i];
-			const b = unit[j];
-			const len = Math.min(a.length, b.length);
-			let dot = 0;
-			for (let k = 0; k < len; k++) dot += a[k] * b[k];
-			if (dot > best[i].cos) best[i] = { j, cos: dot };
-			if (dot > best[j].cos) best[j] = { j: i, cos: dot };
+type MeaningPair = { i: number; j: number; cos: number };
+
+/** What `closestPairs` keeps between calls: the unit vectors and each one's closest partner. */
+export class NeighborCache {
+	/** @internal */ state?: { dim: number; unit: Float32Array; hashes: string[]; bestJ: Int32Array; bestCos: Float64Array };
+}
+
+/**
+ * Dot product of two rows of `u`, summed in index order. Every comparison in this file sums in this
+ * order (the tiled kernel below too, one chain per pair), so a pair has one value however it was reached.
+ */
+function rowDot(u: Float32Array, a: number, b: number, d: number): number {
+	let s = 0;
+	for (let k = 0; k < d; k++) s += u[a + k] * u[b + k];
+	return s;
+}
+
+/** The four dot products of rows `a0`, `a1` with rows `b0`, `b1`: each is `rowDot` of its pair, with the row loads shared. */
+function dot2x2(u: Float32Array, a0: number, a1: number, b0: number, b1: number, d: number, out: Float64Array): void {
+	let s00 = 0, s01 = 0, s10 = 0, s11 = 0;
+	for (let k = 0; k < d; k++) {
+		const x0 = u[a0 + k], x1 = u[a1 + k], y0 = u[b0 + k], y1 = u[b1 + k];
+		s00 += x0 * y0;
+		s01 += x0 * y1;
+		s10 += x1 * y0;
+		s11 += x1 * y1;
+	}
+	out[0] = s00;
+	out[1] = s01;
+	out[2] = s10;
+	out[3] = s11;
+}
+
+/** Two hashes of a row's float bits, as a map key; equal keys are confirmed by comparing the rows. */
+function rowHash(u: Float32Array, a: number, d: number): string {
+	const bits = new Uint32Array(u.buffer, u.byteOffset + a * 4, d);
+	let h1 = 0x811c9dc5, h2 = 0x9e3779b9;
+	for (let k = 0; k < d; k++) {
+		h1 = Math.imul(h1 ^ bits[k], 16777619);
+		h2 = Math.imul(h2 + bits[k], 0x85ebca6b) ^ (h2 >>> 13);
+	}
+	return `${h1 >>> 0}:${h2 >>> 0}`;
+}
+
+function sameRow(x: Float32Array, a: number, y: Float32Array, b: number, d: number): boolean {
+	for (let k = 0; k < d; k++) if (x[a + k] !== y[b + k]) return false;
+	return true;
+}
+
+/**
+ * The closest other vector of each vector: the highest cosine, the lowest index when several are equal.
+ * Yields now and then so a caller can give the event loop a turn. With a `cache` from an earlier call, only
+ * vectors that are new since then are compared with all the others (and the few whose closest vector went away).
+ */
+function* closestSteps(vectors: ArrayLike<number>[], cache?: NeighborCache): Generator<void, { bestJ: Int32Array; bestCos: Float64Array }, void> {
+	const n = vectors.length;
+	const bestJ = new Int32Array(n).fill(-1);
+	const bestCos = new Float64Array(n).fill(-Infinity);
+	if (!n) return { bestJ, bestCos };
+	const d = vectors[0].length;
+	if (vectors.some((v) => v.length !== d)) {
+		// Vectors of unequal length are compared over the shorter one's length.
+		const unit = vectors.map((v) => {
+			let s = 0;
+			for (let k = 0; k < v.length; k++) s += v[k] * v[k];
+			const norm = Math.sqrt(s) || 1;
+			return Float32Array.from(v, (x) => x / norm);
+		});
+		for (let i = 0; i < n; i++) {
+			for (let j = i + 1; j < n; j++) {
+				const a = unit[i];
+				const b = unit[j];
+				const len = Math.min(a.length, b.length);
+				let dot = 0;
+				for (let k = 0; k < len; k++) dot += a[k] * b[k];
+				if (dot > bestCos[i]) (bestJ[i] = j), (bestCos[i] = dot);
+				if (dot > bestCos[j]) (bestJ[j] = i), (bestCos[j] = dot);
+			}
+			yield;
 		}
-	const out: { i: number; j: number; cos: number }[] = [];
-	for (let i = 0; i < unit.length; i++) {
-		const { j, cos } = best[i];
-		if (j > i && best[j].j === i && cos >= min) out.push({ i, j, cos });
+		if (cache) cache.state = undefined;
+		return { bestJ, bestCos };
+	}
+	const unit = new Float32Array(n * d);
+	for (let i = 0; i < n; i++) {
+		const v = vectors[i];
+		let s = 0;
+		for (let k = 0; k < d; k++) s += v[k] * v[k];
+		const norm = Math.sqrt(s) || 1;
+		for (let k = 0; k < d; k++) unit[i * d + k] = v[k] / norm;
+		if (i % 256 === 255) yield;
+	}
+	const hashes: string[] = [];
+	if (cache)
+		for (let i = 0; i < n; i++) {
+			hashes.push(rowHash(unit, i * d, d));
+			if (i % 512 === 511) yield;
+		}
+	const save = () => {
+		if (cache) cache.state = { dim: d, unit, hashes, bestJ, bestCos };
+	};
+	const full = function* (): Generator<void, void, void> {
+		const consider = (i: number, j: number, dot: number) => {
+			if (dot > bestCos[i] || (dot === bestCos[i] && j < bestJ[i])) (bestJ[i] = j), (bestCos[i] = dot);
+			if (dot > bestCos[j] || (dot === bestCos[j] && i < bestJ[j])) (bestJ[j] = i), (bestCos[j] = dot);
+		};
+		// Tiles of rows, so the rows of a tile stay in the processor's cache while the other tile passes by.
+		const T = 32;
+		const out = new Float64Array(4);
+		for (let i0 = 0; i0 < n; i0 += T) {
+			const i1 = Math.min(i0 + T, n);
+			for (let j0 = i0; j0 < n; j0 += T) {
+				const j1 = Math.min(j0 + T, n);
+				if (j0 === i0) {
+					for (let i = i0; i < i1; i++) for (let j = i + 1; j < j1; j++) consider(i, j, rowDot(unit, i * d, j * d, d));
+				} else {
+					let i = i0;
+					for (; i + 1 < i1; i += 2) {
+						let j = j0;
+						for (; j + 1 < j1; j += 2) {
+							dot2x2(unit, i * d, (i + 1) * d, j * d, (j + 1) * d, d, out);
+							consider(i, j, out[0]);
+							consider(i, j + 1, out[1]);
+							consider(i + 1, j, out[2]);
+							consider(i + 1, j + 1, out[3]);
+						}
+						for (; j < j1; j++) {
+							consider(i, j, rowDot(unit, i * d, j * d, d));
+							consider(i + 1, j, rowDot(unit, (i + 1) * d, j * d, d));
+						}
+					}
+					for (; i < i1; i++) for (let j = j0; j < j1; j++) consider(i, j, rowDot(unit, i * d, j * d, d));
+				}
+				yield;
+			}
+		}
+	};
+	const prev = cache?.state;
+	// Rows equal to a row of the earlier call, if their order is unchanged (a moved lesson could change which of equal cosines wins).
+	let match: Int32Array | undefined;
+	let changed = n;
+	if (prev && prev.dim === d && prev.hashes.length) {
+		const old = new Map<string, number[]>();
+		prev.hashes.forEach((h, o) => old.set(h, [...(old.get(h) ?? []), o]));
+		const m = new Int32Array(n).fill(-1);
+		let last = -1;
+		let ordered = true;
+		changed = 0;
+		for (let r = 0; r < n; r++) {
+			const q = old.get(hashes[r]);
+			const at = q?.findIndex((o) => sameRow(prev.unit, o * d, unit, r * d, d)) ?? -1;
+			if (q && at >= 0) {
+				m[r] = q.splice(at, 1)[0];
+				if (m[r] < last) ordered = false;
+				last = m[r];
+			} else changed++;
+		}
+		if (ordered && changed <= n / 4) match = m;
+	}
+	if (!match || !prev) {
+		yield* full();
+		save();
+		return { bestJ, bestCos };
+	}
+	const fresh = new Int32Array(prev.hashes.length).fill(-1);
+	const isNew: number[] = [];
+	const dirty: number[] = [];
+	for (let r = 0; r < n; r++) if (match[r] >= 0) fresh[match[r]] = r;
+	for (let r = 0; r < n; r++) {
+		if (match[r] < 0) isNew.push(r);
+		else {
+			const pj = prev.bestJ[match[r]];
+			if (pj < 0) continue;
+			if (fresh[pj] >= 0) (bestJ[r] = fresh[pj]), (bestCos[r] = prev.bestCos[match[r]]);
+			else dirty.push(r);
+		}
+	}
+	const redo = new Uint8Array(n);
+	for (const r of isNew) redo[r] = 1;
+	for (const r of dirty) redo[r] = 1;
+	for (const k of isNew) {
+		for (let i = 0; i < n; i++) {
+			if (i === k) continue;
+			const dot = rowDot(unit, k * d, i * d, d);
+			if (dot > bestCos[k]) (bestJ[k] = i), (bestCos[k] = dot);
+			// A row that is not recomputed below takes the new vector if it is closer (or as close, with the lower index).
+			if (!redo[i] && (dot > bestCos[i] || (dot === bestCos[i] && k < bestJ[i]))) (bestJ[i] = k), (bestCos[i] = dot);
+		}
+		yield;
+	}
+	for (const r of dirty) {
+		for (let i = 0; i < n; i++) {
+			if (i === r) continue;
+			const dot = rowDot(unit, r * d, i * d, d);
+			if (dot > bestCos[r]) (bestJ[r] = i), (bestCos[r] = dot);
+		}
+		yield;
+	}
+	save();
+	return { bestJ, bestCos };
+}
+
+function* closestPairSteps(vectors: ArrayLike<number>[], min: number, cache?: NeighborCache): Generator<void, MeaningPair[], void> {
+	const { bestJ, bestCos } = yield* closestSteps(vectors, cache);
+	const out: MeaningPair[] = [];
+	for (let i = 0; i < vectors.length; i++) {
+		const j = bestJ[i];
+		if (j > i && bestJ[j] === i && bestCos[i] >= min) out.push({ i, j, cos: bestCos[i] });
 	}
 	return out;
 }
 
-export function auditLessons(notes: Note[], now = new Date(), opts: AuditOptions = {}): Finding[] {
+/** Run a generator to its end. */
+function finish<T>(g: Generator<void, T, void>): T {
+	for (;;) {
+		const r = g.next();
+		if (r.done) return r.value;
+	}
+}
+
+/** Run a generator to its end, giving the event loop a turn whenever it has worked for `sliceMs`. */
+async function finishInSlices<T>(g: Generator<void, T, void>, sliceMs: number): Promise<T> {
+	let since = performance.now();
+	for (;;) {
+		const r = g.next();
+		if (r.done) return r.value;
+		if (performance.now() - since >= sliceMs) {
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			since = performance.now();
+		}
+	}
+}
+
+/** The most one stretch of similarity work may run before the event loop gets a turn. */
+export const AUDIT_SLICE_MS = 8;
+
+/** Pairs (i < j) whose lessons are each other's closest by cosine, at or above `min`. */
+export function closestPairs(vectors: ArrayLike<number>[], min = MEANING_PAIR_COS, cache?: NeighborCache): MeaningPair[] {
+	return finish(closestPairSteps(vectors, min, cache));
+}
+
+/** `closestPairs` that gives the event loop a turn every few milliseconds instead of holding it for the whole comparison. */
+export function closestPairsAsync(vectors: ArrayLike<number>[], min = MEANING_PAIR_COS, cache?: NeighborCache, sliceMs = AUDIT_SLICE_MS): Promise<MeaningPair[]> {
+	return finishInSlices(closestPairSteps(vectors, min, cache), sliceMs);
+}
+
+function* auditSteps(notes: Note[], now: Date, opts: AuditOptions): Generator<void, Finding[], void> {
 	const out: Finding[] = [];
 	for (const n of notes) {
 		const bytes = Buffer.byteLength(serializeNote(n));
 		if (bytes > NOTE_WARN_BYTES) out.push({ kind: "big", topic: n.topic, bytes, count: n.lessons.length });
 	}
+	yield;
 	const all = notes.flatMap((n) => n.lessons.map((lesson) => ({ topic: n.topic, lesson })));
-	const model = new SimilarityModel(all.map((x) => x.lesson));
+	// A pair can only be similar from the weaker of the two word conditions on.
+	const floor = Math.min(opts.score ?? SIMILAR_SCORE, SIMILAR_WEAK_SCORE);
+	const shared = opts.words;
+	let model: SimilarityModel;
+	let candidates: { i: number; j: number; score: number }[];
+	if (shared?.model && shared.floor <= floor && shared.lessons.length === all.length && shared.lessons.every((l, i) => l === all[i].lesson)) {
+		model = shared.model;
+		candidates = shared.pairs;
+	} else {
+		model = yield* SimilarityModel.build(all.map((x) => x.lesson));
+		candidates = yield* model.scoredPairs(floor);
+		if (shared) Object.assign(shared, { lessons: all.map((x) => x.lesson), floor, model, pairs: candidates });
+	}
 	const byWords: { i: number; j: number; score: number }[] = [];
-	for (let i = 0; i < all.length; i++)
-		for (let j = i + 1; j < all.length; j++) {
-			const score = model.similar(i, j, opts.score);
-			if (score !== undefined) byWords.push({ i, j, score });
-		}
-	const byMeaning = opts.meaningPairs ?? (opts.vectors?.length === all.length ? closestPairs(opts.vectors) : []);
+	for (const [at, { i, j }] of candidates.entries()) {
+		const score = model.similar(i, j, opts.score);
+		if (score !== undefined) byWords.push({ i, j, score });
+		if (at % 2048 === 2047) yield;
+	}
+	yield;
+	const byMeaning = opts.meaningPairs ?? (opts.vectors?.length === all.length ? yield* closestPairSteps(opts.vectors, MEANING_PAIR_COS, opts.neighbors) : []);
 	const meaning = new Map(byMeaning.map((p) => [`${p.i},${p.j}`, p.cos]));
 	const finding = (i: number, j: number): Finding => {
 		const [a, b] = [all[i], all[j]];
@@ -2040,17 +2426,21 @@ export function auditLessons(notes: Note[], now = new Date(), opts: AuditOptions
 	const both = byWords.filter((p) => meaning.has(`${p.i},${p.j}`));
 	const wordsOnly = byWords.filter((p) => !meaning.has(`${p.i},${p.j}`)).sort((p, q) => q.score - p.score);
 	const meaningOnly = byMeaning.filter((p) => !wordKeys.has(`${p.i},${p.j}`)).sort((p, q) => q.cos - p.cos);
-	const ordered = both.sort((p, q) => q.score - p.score).map((p) => finding(p.i, p.j));
+	const ordered: { i: number; j: number }[] = both.sort((p, q) => q.score - p.score);
 	for (let k = 0; k < Math.max(wordsOnly.length, meaningOnly.length); k++)
-		for (const p of [wordsOnly[k], meaningOnly[k]]) if (p) ordered.push(finding(p.i, p.j));
+		for (const p of [wordsOnly[k], meaningOnly[k]]) if (p) ordered.push(p);
 	let fresh = 0;
 	const max = opts.maxPairs ?? TIDY_MAX_PAIRS;
-	for (const f of ordered) {
+	for (const [at, p] of ordered.entries()) {
+		// Without reviewed pairs to keep, nothing past the shown ones is needed.
+		if (!opts.reviewed && fresh >= max) break;
+		const f = finding(p.i, p.j);
 		if (opts.reviewed?.has(findingKey(f))) out.push(f);
 		else if (fresh < max) {
 			out.push(f);
 			fresh++;
 		}
+		if (at % 256 === 255) yield;
 	}
 	for (const n of notes) {
 		// A note kept only for its hand-written intro or frontmatter has no lessons to move.
@@ -2059,6 +2449,15 @@ export function auditLessons(notes: Note[], now = new Date(), opts: AuditOptions
 		if (!newest || daysBetween(newest, now) >= TIDY_SMALL_AGE_DAYS) out.push({ kind: "small", topic: n.topic, count: n.lessons.length, newest });
 	}
 	return out;
+}
+
+export function auditLessons(notes: Note[], now = new Date(), opts: AuditOptions = {}): Finding[] {
+	return finish(auditSteps(notes, now, opts));
+}
+
+/** `auditLessons` that gives the event loop a turn every few milliseconds, for a session that keeps answering while it works. Same result. */
+export function auditLessonsAsync(notes: Note[], now = new Date(), opts: AuditOptions = {}, sliceMs = AUDIT_SLICE_MS): Promise<Finding[]> {
+	return finishInSlices(auditSteps(notes, now, opts), sliceMs);
 }
 
 export function findingLine(f: Finding): string {
