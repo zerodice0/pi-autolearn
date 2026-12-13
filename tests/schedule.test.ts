@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import autolearn from "../index.ts";
 import {
-	auditLessons, claimTidy, knownHosts, newestNoteMtime, prepareDirs, readTidyFile, readTidyState, serializeNote, updateTidyFile,
+	auditLessons, startTidy, finishTidy, newTidyId, reviewedKeys, knownHosts, newestNoteMtime, prepareDirs, readTidyFile, readTidyState, serializeNote, updateTidyFile,
 } from "../lessons.ts";
 import type { Note } from "../lessons.ts";
 import {
@@ -227,7 +227,11 @@ test("lessons: the tidy file keeps schedule and runs when a tidy is claimed; aud
 		raw.schedule = base;
 		raw.runs = [{ at: "x", host: "server", status: "ok" }];
 	});
-	await claimTidy(dirs, "laptop", [], new Date("2026-12-02T00:00:00Z"));
+	{
+		const id = newTidyId();
+		await startTidy(dirs, { id, host: "laptop", kind: "auto", keys: reviewedKeys([]), now: new Date("2026-12-02T00:00:00Z") });
+		await finishTidy(dirs, id);
+	}
 	const raw = readTidyFile(dirs.dir);
 	expect(raw.schedule).toEqual(base);
 	expect(raw.runs).toHaveLength(1);
@@ -376,6 +380,7 @@ test("timer run: tidies the owner's folder once, records the result, and skips w
 	expect(await f.emit("input", { text: "autolearn:scheduled-tidy", source: "interactive" })).toEqual({ action: "handled" });
 	await f.tools.get("lesson_record").execute("1", { action: "replace", topic: "a", title: signing(1).title, body: "합친 본문" });
 	await f.tools.get("lesson_record").execute("2", { action: "delete", topic: "a", title: signing(2).title });
+	await f.emit("message_end", { message: { role: "assistant", stopReason: "stop" } });
 	await f.emit("agent_settled", { aborted: false });
 	const runs = parseRuns(readTidyFile(dirs.dir).runs);
 	expect(runs).toHaveLength(1);
@@ -451,6 +456,7 @@ test("timer run: a usage-limit error moves the run to the fallback model, which 
 	expect(f.switched).toEqual(["openai-codex/gpt-6.2-sol", "thinking:xhigh"]);
 	// Only once: a second failure of the fallback ends the run.
 	await f.tools.get("lesson_record").execute("1", { action: "delete", topic: "a", title: signing(2).title });
+	await f.emit("message_end", { message: { role: "assistant", stopReason: "stop" } });
 	await f.emit("agent_settled", { aborted: false });
 	expect(parseRuns(readTidyFile(dirs.dir).runs).at(-1)).toMatchObject({
 		status: "ok", model: "openai-codex/gpt-6.2-sol", fallbackFrom: "anthropic/claude-sonnet-4-5", fallbackReason: "사용량 소진", changes: { delete: 1 },
@@ -476,6 +482,7 @@ test("timer run: a usage-limit error moves the run to the fallback model, which 
 	await h.emit("session_start");
 	expect(((await h.emit("input", trigger)) as any).action).toBe("transform");
 	expect(h.switched).toEqual(["openai-codex/gpt-6.2-sol", "thinking:xhigh"]);
+	await h.emit("message_end", { message: { role: "assistant", stopReason: "stop" } });
 	await h.emit("agent_settled", { aborted: false });
 	expect(parseRuns(readTidyFile(dirs.dir).runs).at(-1)).toMatchObject({ status: "ok", fallbackFrom: "anthropic/claude-sonnet-4-5", fallbackReason: "인증 없음" });
 });

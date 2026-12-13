@@ -1768,8 +1768,12 @@ export function findingLine(f: Finding): string {
 export interface TidyState {
 	last: string;
 	host: string;
-	/** Keys of the findings shown in the last run; they do not start another run on their own. */
+	/** Keys of the findings shown in the last finished run; they do not start another run on their own. */
 	reviewed: string[];
+	/** When the last automatic run failed or was given up; sessions wait `TIDY_RETRY_MS` before trying again (`autoTidyWait` reads it from the file itself, also before any run finished). */
+	failedAt?: string;
+	/** The run that is under way, if any. */
+	running?: TidyClaim;
 }
 
 export function findingKey(f: Finding): string {
@@ -1785,16 +1789,33 @@ export function pendingFindings(findings: Finding[], state: TidyState | undefine
 
 const tidyFile = (dir: string) => path.join(dir, ".autolearn-tidy.json");
 
-/** Last tidy run for this lessons folder. Shared by every host that syncs the vault. */
+/** The tidy state inside the parsed `.autolearn-tidy.json`; undefined while no run has finished. */
+export function tidyStateOf(raw: Raw): TidyState | undefined {
+	if (typeof raw.last !== "string") return undefined;
+	const reviewed = Array.isArray(raw.reviewed) ? raw.reviewed.filter((k): k is string => typeof k === "string") : [];
+	const running = parseTidyClaim(raw.running);
+	return {
+		last: raw.last,
+		host: String(raw.host ?? ""),
+		reviewed,
+		...(typeof raw.failedAt === "string" ? { failedAt: raw.failedAt } : {}),
+		...(running ? { running } : {}),
+	};
+}
+
+/** Last finished tidy run for this lessons folder. Shared by every host that syncs the vault. */
 export function readTidyState(dir: string): TidyState | undefined {
 	try {
 		const raw = JSON.parse(readRegularFile(tidyFile(dir)) ?? "null");
-		if (!isObj(raw) || typeof raw.last !== "string") return undefined;
-		const reviewed = Array.isArray(raw.reviewed) ? raw.reviewed.filter((k): k is string => typeof k === "string") : [];
-		return { last: raw.last, host: String(raw.host ?? ""), reviewed };
+		return isObj(raw) ? tidyStateOf(raw) : undefined;
 	} catch {
 		return undefined;
 	}
+}
+
+/** The tidy run that is under way (live or not), whether or not an earlier run has finished. */
+export function readTidyClaim(dir: string): TidyClaim | undefined {
+	return parseTidyClaim(readTidyFile(dir).running);
 }
 
 export function tidyDue(state: TidyState | undefined, now = new Date()): boolean {
@@ -1824,17 +1845,148 @@ export function stillReviewed(notes: Note[], reviewed: readonly string[]): strin
 	});
 }
 
+/** How long a started tidy run keeps other runs out; a run that died is retried after this at the latest. */
+export const TIDY_LEASE_MS = 60 * 60 * 1000;
+/** After a failed automatic run, sessions wait this long before they try again. */
+export const TIDY_RETRY_MS = 60 * 60 * 1000;
+
+export type TidyKind = "auto" | "manual" | "scheduled";
+
 /**
- * Record that a tidy run starts now, before it runs, so other sessions and hosts skip this interval.
- * `findings` are the current findings; they count as reviewed from now on, together with `keep`
- * (from `stillReviewed`).
+ * A tidy run that has started and not finished. `keys` are the findings it will count as reviewed, but
+ * only once it succeeds (`finishTidy`); a run that fails, is stopped or dies leaves `reviewed` as it was.
  */
-export async function claimTidy(dirs: Dirs, host: string, findings: Finding[], now = new Date(), keep: readonly string[] = []): Promise<void> {
+export interface TidyClaim {
+	/** Tells this run from every other run, also on the same host: only the owner can finish or drop it. */
+	id: string;
+	host: string;
+	/** The machine's hostname and the process id, to tell a dead run on this machine from a live one. */
+	machine: string;
+	pid: number;
+	kind: TidyKind;
+	at: string;
+	/** The claim stops counting at this time, whatever the process does. */
+	until: string;
+	keys: string[];
+}
+
+export function parseTidyClaim(v: unknown): TidyClaim | undefined {
+	if (!isObj(v)) return undefined;
+	const { id, host, machine, pid, kind, at, until, keys } = v;
+	if (typeof id !== "string" || !id || typeof host !== "string" || typeof at !== "string" || typeof until !== "string") return undefined;
+	if (kind !== "auto" && kind !== "manual" && kind !== "scheduled") return undefined;
+	return {
+		id,
+		host,
+		machine: typeof machine === "string" ? machine : "",
+		pid: typeof pid === "number" && Number.isInteger(pid) && pid > 0 ? pid : 0,
+		kind,
+		at,
+		until,
+		keys: Array.isArray(keys) ? keys.filter((k): k is string => typeof k === "string") : [],
+	};
+}
+
+function pidAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (e) {
+		return (e as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+/**
+ * Whether a claim still keeps other runs out: before its end time, and not made by a process on this
+ * machine that is gone. A claim from another machine can only be judged by its end time.
+ */
+export function claimLive(c: TidyClaim, now = new Date(), machine = os.hostname()): boolean {
+	if (!(Date.parse(c.until) > now.getTime())) return false;
+	return !(c.machine === machine && c.pid > 0 && !pidAlive(c.pid));
+}
+
+/** A fresh identifier for one tidy run. */
+export const newTidyId = (): string => randomBytes(12).toString("hex");
+
+/** The keys a successful run counts as reviewed: the current findings, plus reviewed pairs that still hold (`stillReviewed`). */
+export function reviewedKeys(findings: readonly Finding[], keep: readonly string[] = []): string[] {
+	return [...new Set([...findings.map(findingKey), ...keep])].sort();
+}
+
+/** Why an automatic run is not due now, judged on the latest state in the file; undefined when it is due. */
+export function autoTidyWait(raw: Raw, now = new Date()): string | undefined {
+	if (!tidyDue(tidyStateOf(raw), now)) return "이 교훈 폴더는 24시간 안에 이미 정리했습니다";
+	const failed = typeof raw.failedAt === "string" ? Date.parse(raw.failedAt) : Number.NaN;
+	if (now.getTime() - failed < TIDY_RETRY_MS) return "직전 정리가 실패해 잠시 뒤에 다시 시도합니다";
+	return undefined;
+}
+
+/**
+ * Start a tidy run: write the claim, unless another run is live or `eligible` (judged on the file's
+ * latest content, under the folder lock) says no. The claim reaches other hosts only when the vault
+ * syncs, so two hosts that start within one sync delay can both run; the lease and the later
+ * `finishTidy` ownership check bound the damage to one repeated tidy. Nothing is held while the run
+ * works: ordinary lesson writes are not blocked.
+ */
+export async function startTidy(
+	dirs: Dirs,
+	a: { id: string; host: string; kind: TidyKind; keys: readonly string[]; now?: Date; leaseMs?: number; machine?: string; eligible?: (raw: Raw) => string | undefined },
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+	const now = a.now ?? new Date();
+	const machine = a.machine ?? os.hostname();
+	let refused: string | undefined;
 	await updateTidyFile(dirs, (raw) => {
-		raw.last = now.toISOString();
-		raw.host = host;
-		raw.reviewed = [...new Set([...findings.map(findingKey), ...keep])].sort();
+		const cur = parseTidyClaim(raw.running);
+		if (cur && cur.id !== a.id && claimLive(cur, now, machine)) {
+			refused = `${cur.host}에서 정리(${cur.kind})가 ${cur.at}부터 진행 중입니다`;
+			return false;
+		}
+		refused = a.eligible?.(raw);
+		if (refused) return false;
+		raw.running = {
+			id: a.id,
+			host: a.host,
+			machine,
+			pid: process.pid,
+			kind: a.kind,
+			at: now.toISOString(),
+			until: new Date(now.getTime() + (a.leaseMs ?? TIDY_LEASE_MS)).toISOString(),
+			keys: [...a.keys],
+		} satisfies TidyClaim;
 	});
+	return refused ? { ok: false, reason: refused } : { ok: true };
+}
+
+/**
+ * The run `id` succeeded: its findings count as reviewed and the interval starts. False (nothing
+ * written) when the claim is gone or belongs to another run, as after a lease that ran out.
+ */
+export async function finishTidy(dirs: Dirs, id: string): Promise<boolean> {
+	let done = false;
+	await updateTidyFile(dirs, (raw) => {
+		const cur = parseTidyClaim(raw.running);
+		if (!cur || cur.id !== id) return false;
+		raw.last = cur.at;
+		raw.host = cur.host;
+		raw.reviewed = [...cur.keys];
+		delete raw.running;
+		delete raw.failedAt;
+		done = true;
+	});
+	return done;
+}
+
+/** The run `id` failed, was stopped or timed out: drop its claim so the findings come back. False when the claim is not this run's. */
+export async function abandonTidy(dirs: Dirs, id: string, now = new Date()): Promise<boolean> {
+	let done = false;
+	await updateTidyFile(dirs, (raw) => {
+		const cur = parseTidyClaim(raw.running);
+		if (!cur || cur.id !== id) return false;
+		delete raw.running;
+		raw.failedAt = now.toISOString();
+		done = true;
+	});
+	return done;
 }
 
 /** The whole `.autolearn-tidy.json` (also holds the scheduled tidy settings and run records); `{}` when missing or invalid. */
@@ -1848,10 +2000,11 @@ export function readTidyFile(dir: string): Raw {
 }
 
 /**
- * Read, change and atomically rewrite `.autolearn-tidy.json`, keeping keys `mutate` does not touch.
+ * Read, change and atomically rewrite `.autolearn-tidy.json`, keeping keys `mutate` does not touch;
+ * `mutate` returning `false` leaves the file unwritten.
  * Takes the folder lock itself: never call it from inside `withFolderLock`.
  */
-export async function updateTidyFile(dirs: Dirs, mutate: (raw: Raw) => void): Promise<Raw> {
+export async function updateTidyFile(dirs: Dirs, mutate: (raw: Raw) => void | false): Promise<Raw> {
 	const file = tidyFile(dirs.dir);
 	// Read, change and write under the folder lock, so another process cannot change the file in between.
 	return withFolderLock(dirs.dir, (check) => withLock(file, async () => {
@@ -1866,7 +2019,8 @@ export async function updateTidyFile(dirs: Dirs, mutate: (raw: Raw) => void): Pr
 			if (!isObj(parsed)) throw new Error(`${file}을(를) JSON으로 읽을 수 없어 고치지 않았습니다. 손으로 고치거나 지우세요.`);
 			raw = parsed;
 		}
-		mutate(raw);
+		// `false` means nothing changes: the file is left as it is.
+		if (mutate(raw) === false) return raw;
 		check();
 		await atomicWrite(file, `${JSON.stringify(raw, null, 1)}\n`);
 		return raw;

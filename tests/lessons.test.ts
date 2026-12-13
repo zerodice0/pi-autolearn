@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
-	DEFAULT_RULES, NOTE_WARN_BYTES, defaultVaultOf, TopicCache, auditLessons, buildPromptBlock, claimTidy, discoverVaults, findingKey,
+	DEFAULT_RULES, NOTE_WARN_BYTES, defaultVaultOf, TopicCache, auditLessons, buildPromptBlock, startTidy, finishTidy, newTidyId, reviewedKeys, discoverVaults, findingKey,
 	parseConfig, parseNote, pendingFindings, prepareDirs, readTidyState, renderIndex, tidyDue, titleSimilarity,
 	MEANING_PAIR_COS, closestPairs, findingLine, stillReviewed, checkDirs, defaultSearchLimit, requestedSearchLimit, searchLessonsDetail, isExclusive, isProjectTopic, listTopics, ownTopics, planGroup, planPrefixMigration, planRename, renameTopics, projectRoot, projectTopic, readNotes, recordLesson, resolveProject, searchLessons, searchLimit, searchTopic, serializeNote,
 	replacedMeta, readTidyFile, updateTidyFile, similarLessons, lessonTokens, setProjectChoice, updateConfig, vaultChoices, rebuildIndex, updateIndex, findConflictCopies, conflictLines, conflictWarning, notesSignature,
@@ -31,6 +31,14 @@ function mkdir(dir: string) {
 
 function fixture(name: string) {
 	return mkdir(path.join(suiteDir, name));
+}
+
+/** A tidy run that started and succeeded: its findings (and the reviewed pairs to keep) count as reviewed. */
+async function markReviewed(dirs: Awaited<ReturnType<typeof prepareDirs>>, host: string, findings: Parameters<typeof reviewedKeys>[0], now = new Date(), keep: readonly string[] = []) {
+	const id = newTidyId();
+	const got = await startTidy(dirs, { id, host, kind: "auto", keys: reviewedKeys(findings, keep), now });
+	expect(got.ok).toBe(true);
+	expect(await finishTidy(dirs, id)).toBe(true);
 }
 
 function recordEnv(name: string) {
@@ -1033,11 +1041,11 @@ test("tidy claim: a run without vectors keeps the pairs that meaning found and w
 	const pairKey = findingKey(day1.find((f) => f.kind === "similar")!);
 	const env = recordEnv("tidy-keep");
 	const dirs = await prepareDirs(env.vaultPath, env.dir);
-	await claimTidy(dirs, "h", day1);
+	await markReviewed(dirs, "h", day1);
 	// Day 2 runs without vectors: the pair is not found, but its key stays reviewed.
 	const day2 = auditLessons(notes, new Date(2026, 11, 2));
 	expect(day2.filter((f) => f.kind === "similar")).toEqual([]);
-	await claimTidy(dirs, "h", day2, new Date(2026, 11, 2), stillReviewed(notes, readTidyState(dirs.dir)!.reviewed));
+	await markReviewed(dirs, "h", day2, new Date(2026, 11, 2), stillReviewed(notes, readTidyState(dirs.dir)!.reviewed));
 	expect(readTidyState(dirs.dir)!.reviewed).toContain(pairKey);
 	// Day 3 has vectors again: nothing new to review.
 	expect(pendingFindings(auditLessons(notes, new Date(2026, 11, 3), { vectors }), readTidyState(dirs.dir)).filter((f) => f.kind === "similar")).toEqual([]);
@@ -1059,7 +1067,7 @@ test("tidy state: due once a day, claimed findings stop counting except notes st
 		{ kind: "similar", a: { topic: "b", title: "y" }, b: { topic: "a", title: "x" }, score: 0.5, rev: "0123abcd" },
 	] as const;
 	const now = new Date(2026, 10, 25, 12);
-	await claimTidy(dirs, "laptop", [...findings], now);
+	await markReviewed(dirs, "laptop", [...findings], now);
 	const state = readTidyState(dirs.dir)!;
 	expect(state).toEqual({ last: now.toISOString(), host: "laptop", reviewed: [...findings].map(findingKey).sort() });
 	expect(findingKey(findings[2])).toBe(findingKey({ ...findings[2], a: findings[2].b, b: findings[2].a }));

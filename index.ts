@@ -13,8 +13,19 @@ import {
 	auditLessons,
 	buildPromptBlock,
 	checkDirs,
-	claimTidy,
+	abandonTidy,
+	autoTidyWait,
+	claimLive,
 	closestPairs,
+	TIDY_LEASE_MS,
+	type TidyClaim,
+	finishTidy,
+	newTidyId,
+	parseTidyClaim,
+	readTidyClaim,
+	reviewedKeys,
+	startTidy,
+	type Dirs,
 	findingKey,
 	stillReviewed,
 	conflictLines,
@@ -55,7 +66,6 @@ import {
 	type Resolution,
 	resolveProject,
 	setProjectChoice,
-	tidyDue,
 	TopicCache,
 	updateConfig,
 	vaultChoices,
@@ -198,6 +208,16 @@ export default function autolearn(pi: ExtensionAPI) {
 	 * compaction. Only the lesson tools are allowed then.
 	 */
 	let capturing: false | "nudge" | "tidy" | "compact" = false;
+	/**
+	 * The tidy run this session started (automatic or `/autolearn tidy`), from its claim in the vault until
+	 * the turn settles. It counts as reviewed only when the turn really succeeded (`answered`, no `failure`,
+	 * not `aborted`); otherwise the claim is dropped and the findings come back.
+	 */
+	let tidyRun: { id: string; dirs: Dirs; answered: boolean; failure?: string; aborted: boolean } | undefined;
+	/** A tidy run is being claimed; a second start from the same session waits for the first. */
+	let tidyStarting = false;
+	/** Why the config could not be read at the last refresh (scheduled runs do not start then). */
+	let cfgError: string | undefined;
 	/** The compaction capture interrupts a running task, which resumes once the capture answers without tools. */
 	let midRun = false;
 	/** Lesson tool calls made by the current mid-run capture. */
@@ -265,8 +285,12 @@ export default function autolearn(pi: ExtensionAPI) {
 	};
 	const readSchedule = (dir: string) => parseSchedule(readTidyFile(dir).schedule);
 	const readRuns = (dir: string) => parseRuns(readTidyFile(dir).runs);
-	const appendRun = async (f: Folder, r: RunRecord) =>
-		updateTidyFile(await prepareDirs(f.vaultPath, f.dir), (raw) => void (raw.runs = withRun(parseRuns(raw.runs), r)));
+	/** Append a run record; with `guard`, only when it still holds on the file's latest content (under the folder lock). */
+	const appendRun = async (f: Folder, r: RunRecord, guard?: (raw: Record<string, unknown>) => boolean) =>
+		updateTidyFile(await prepareDirs(f.vaultPath, f.dir), (raw) => {
+			if (guard && !guard(raw)) return false;
+			raw.runs = withRun(parseRuns(raw.runs), r);
+		});
 	/** The pi launcher a timer runs: pi's managed launcher when present (it finds the current release and its node). */
 	const piLauncher = (): string => {
 		const managed = path.join(getAgentDir(), "bin", "pi");
@@ -346,7 +370,8 @@ export default function autolearn(pi: ExtensionAPI) {
 	 */
 	const reconcileTimers = async (ctx: ExtensionContext) => {
 		const kind = timerKind();
-		if (!kind) return;
+		// While off the timers neither run anything nor are changed (see /autolearn status).
+		if (!kind || !cfg.enabled) return;
 		const host = hostName(cfg);
 		const keep = new Set<string>();
 		for (const f of knownFolders()) {
@@ -421,12 +446,18 @@ export default function autolearn(pi: ExtensionAPI) {
 		| {
 				folder?: Folder;
 				error?: string;
+				/** The trigger message was seen; a second one (also while the first is still being prepared) does nothing. */
+				attempted: boolean;
 				started: boolean;
 				recorded: boolean;
 				findings: number;
 				changes: Record<string, number>;
 				timedOut: boolean;
 				failure?: string;
+				/** The model finished at least one message without an error. */
+				answered: boolean;
+				/** The claim this run wrote in the vault; dropped unless the run succeeds. */
+				claim?: { id: string; dirs: Dirs };
 				schedule?: Schedule;
 				/** `provider/id` of the model the run uses now. */
 				model?: string;
@@ -435,13 +466,22 @@ export default function autolearn(pi: ExtensionAPI) {
 		  }
 		| undefined;
 	const log = (m: string) => console.error(`[autolearn ${new Date().toISOString()}] ${m}`);
-	const startHeadless = (dir: string) => {
-		headless = { started: false, recorded: false, findings: 0, changes: {}, timedOut: false };
+	/**
+	 * Why a run started outside a working session (the timer, `schedule run`, `--autolearn-tidy-now`)
+	 * must not start: autolearn is off, or its settings cannot be read. Reads the settings again, so a
+	 * switch made after the process started also counts. Being off stops forced runs and embedding too.
+	 */
+	const unattendedOff = (): string | undefined => {
 		try {
 			cfg = loadConfig(configPath());
 		} catch (e) {
-			headless.error = `설정 파일을 읽을 수 없음: ${e instanceof Error ? e.message : String(e)}`;
+			return `설정 파일을 읽을 수 없음: ${e instanceof Error ? e.message : String(e)}`;
 		}
+		return cfg.enabled ? undefined : "autolearn이 꺼져 있음 (/autolearn on)";
+	};
+	const startHeadless = (dir: string) => {
+		headless = { attempted: false, started: false, recorded: false, findings: 0, changes: {}, timedOut: false, answered: false };
+		headless.error = unattendedOff();
 		const want = fs.existsSync(dir) ? fs.realpathSync(dir) : path.resolve(dir);
 		const f = headless.error ? undefined : knownFolders().find((k) => k.dir === want || fs.realpathSync(k.dir) === want);
 		if (!f) {
@@ -461,6 +501,15 @@ export default function autolearn(pi: ExtensionAPI) {
 			return undefined;
 		}
 		const f = h.folder;
+		// Checked again here: nothing below (not even a forced run or the embedding server) may start while off.
+		const off = unattendedOff();
+		if (off) {
+			h.error = off;
+			state = { kind: "off", ruled: false, reason: off };
+			syncActiveTools();
+			log(`실행하지 않음: ${off}`);
+			return undefined;
+		}
 		const host = hostName(cfg);
 		const force = pi.getFlag("autolearn-tidy-now") === true;
 		const sc = readSchedule(f.dir);
@@ -479,22 +528,50 @@ export default function autolearn(pi: ExtensionAPI) {
 		}
 		const depth = DEPTHS[sc?.depth ?? DEFAULT_DEPTH];
 		const notes = readNotes(f.dir);
-		const state = readTidyState(f.dir);
+		const tidy = readTidyState(f.dir);
 		const tv = await tidyVectors(f.dir, notes, { embedding: () => connectEmbedding(pi), wait: true });
 		log("vectors" in tv ? "비슷한 쌍: 단어와 의미(임베딩)로 찾음" : `비슷한 쌍: 단어로만 찾음 (${tv.reason})`);
 		const all = auditLessons(notes, now, {
 			maxPairs: depth.maxPairs,
 			score: depth.score,
 			vectors: "vectors" in tv ? tv.vectors : undefined,
-			reviewed: new Set(state?.reviewed),
+			reviewed: new Set(tidy?.reviewed),
 		});
-		const findings = pendingFindings(all, state);
+		const findings = pendingFindings(all, tidy);
+		// What the file says when the lock is held, not what was read before the model-side work above.
+		const mayRun = (raw: Record<string, unknown>): string | undefined => {
+			if (force) return undefined;
+			const latest = parseSchedule(raw.schedule);
+			if (!latest) return "예약 설정이 없어짐";
+			const again = decideRun({ schedule: latest, host, runs: parseRuns(raw.runs), now: new Date(), active, force: false });
+			return again.run ? undefined : again.reason;
+		};
 		if (!findings.length) {
 			log("정리할 교훈이 없음");
-			await appendRun(f, { at: now.toISOString(), host, status: "nothing" });
+			// Not while another run is live: its outcome is not known, and "nothing" would end today's tries.
+			await appendRun(f, { at: now.toISOString(), host, status: "nothing" }, (raw) => {
+				const cur = parseTidyClaim(raw.running);
+				return !(cur && claimLive(cur, new Date())) && !mayRun(raw);
+			});
 			return undefined;
 		}
-		await claimTidy(await prepareDirs(f.vaultPath, f.dir), host, all, now, stillReviewed(notes, state?.reviewed ?? []));
+		const minutes = sc?.maxMinutes ?? 30;
+		const dirs = await prepareDirs(f.vaultPath, f.dir);
+		const id = newTidyId();
+		const got = await startTidy(dirs, {
+			id,
+			host,
+			kind: "scheduled",
+			keys: reviewedKeys(all, stillReviewed(notes, tidy?.reviewed ?? [])),
+			now,
+			leaseMs: (minutes + 10) * 60_000,
+			eligible: mayRun,
+		});
+		if (!got.ok) {
+			log(`실행하지 않음: ${got.reason}`);
+			return undefined;
+		}
+		h.claim = { id, dirs };
 		h.started = true;
 		h.findings = findings.length;
 		h.schedule = sc;
@@ -503,14 +580,16 @@ export default function autolearn(pi: ExtensionAPI) {
 		if (sc?.fallback && h.model === sc.model && !ctx.modelRegistry.getAvailable().some((m) => `${m.provider}/${m.id}` === sc.model))
 			await useFallback(ctx, "인증 없음");
 		capturing = "tidy";
-		const minutes = sc?.maxMinutes ?? 30;
 		setTimeout(() => {
 			h.timedOut = true;
 			log(`${minutes}분 제한에 걸려 멈춤`);
 			ctx.abort();
 		}, minutes * 60_000).unref();
-		// If abort does not end the process, stop it a little later.
-		setTimeout(() => process.exit(3), (minutes + 3) * 60_000).unref();
+		// If abort does not end the process, record the timeout, drop the claim and stop it a little later.
+		setTimeout(() => {
+			const stop = new Promise<void>((r) => setTimeout(r, 10_000));
+			void Promise.race([finishHeadless("멈추지 않아 프로세스를 끝냄"), stop]).finally(() => process.exit(3));
+		}, (minutes + 3) * 60_000).unref();
 		log(`정리 시작: 후보 ${findings.length}건 (깊이 ${depth.label})`);
 		return tidyPrompt(findings, depth.stale);
 	};
@@ -532,12 +611,17 @@ export default function autolearn(pi: ExtensionAPI) {
 		log(`주 모델 ${h.fallbackFrom}: ${why} → 대체 모델 ${sc.fallback}로 이어서 정리함`);
 		return true;
 	};
+	/**
+	 * End the timer's run: record it, and confirm the findings as reviewed only when the run really
+	 * succeeded (the model answered, no error, no stop, no timeout). Otherwise the claim is dropped, so
+	 * the next firing tidies the same findings again.
+	 */
 	const finishHeadless = async (failure?: string) => {
 		const h = headless;
 		if (!h?.started || h.recorded || !h.folder) return;
 		h.recorded = true;
 		capturing = false;
-		const reason = failure ?? h.failure;
+		const reason = failure ?? h.failure ?? (h.answered || h.timedOut ? undefined : "모델이 끝까지 답하지 않음");
 		const status = h.timedOut ? "timeout" : reason ? "failed" : "ok";
 		const r: RunRecord = {
 			at: new Date().toISOString(),
@@ -549,6 +633,15 @@ export default function autolearn(pi: ExtensionAPI) {
 			...(h.model ? { model: h.model } : {}),
 			...(h.fallbackFrom ? { fallbackFrom: h.fallbackFrom, fallbackReason: h.fallbackReason ?? "" } : {}),
 		};
+		if (h.claim) {
+			try {
+				if (status === "ok") {
+					if (!(await finishTidy(h.claim.dirs, h.claim.id))) log("정리 기록의 소유권이 다른 실행으로 넘어가 검토 항목을 확정하지 않음");
+				} else await abandonTidy(h.claim.dirs, h.claim.id);
+			} catch (e) {
+				log(`정리 기록을 마무리하지 못함 (제한 시간 뒤에 다시 시도할 수 있음): ${e instanceof Error ? e.message : String(e)}`);
+			}
+		}
 		try {
 			await appendRun(h.folder, r);
 		} catch (e) {
@@ -558,18 +651,32 @@ export default function autolearn(pi: ExtensionAPI) {
 	};
 	pi.on("input", async (event, ctx) => {
 		if (!headless || event.text.trim() !== TRIGGER) return;
-		if (headless.started) return { action: "handled" as const };
+		if (headless.attempted) return { action: "handled" as const };
+		headless.attempted = true;
 		try {
 			const prompt = await prepareHeadless(ctx);
 			return prompt ? { action: "transform" as const, text: prompt } : { action: "handled" as const };
 		} catch (e) {
-			log(`실패: ${e instanceof Error ? e.message : String(e)}`);
+			const why = e instanceof Error ? e.message : String(e);
+			log(`실패: ${why}`);
+			// A run that already claimed the findings must give them back, and the failure is recorded.
+			await finishHeadless(why);
 			return { action: "handled" as const };
 		}
 	});
 	pi.on("message_end", (event) => {
 		const m = event.message as { role?: string; stopReason?: string; errorMessage?: string };
-		if (headless?.started && m.role === "assistant" && m.stopReason === "error") headless.failure = m.errorMessage || "모델 오류";
+		if (m.role !== "assistant") return;
+		const bad = m.stopReason === "error" ? m.errorMessage || "모델 오류" : m.stopReason === "aborted" ? "중단됨" : undefined;
+		// A later message without an error (pi retried, or the fallback model went on) clears an earlier error.
+		if (headless?.started) {
+			headless.failure = bad;
+			if (!bad) headless.answered = true;
+		}
+		if (tidyRun) {
+			tidyRun.failure = bad;
+			if (!bad) tidyRun.answered = true;
+		}
 	});
 	// When the scheduled model fails (after pi's own retries), continue the same run on the fallback model:
 	// the run is not settled yet, so pi -p keeps going instead of exiting.
@@ -587,11 +694,29 @@ export default function autolearn(pi: ExtensionAPI) {
 
 	/** End the automated turn. A capture (not a tidy run) restarts the count for the next compaction capture. */
 	const finishCapture = () => {
+		if (capturing === "tidy") void settleTidy(!!tidyRun && tidyRun.answered && !tidyRun.failure && !tidyRun.aborted);
 		if (capturing === "nudge" || capturing === "compact") sinceCapture = 0;
 		if (capturing === "compact") captured = true;
 		capturing = false;
 		midRun = false;
 		captureCalls = 0;
+	};
+
+	/**
+	 * End this session's tidy run: confirm its findings as reviewed after a real success, otherwise drop the
+	 * claim so they come back. Nothing is held in the vault while the model works, so lesson writes go on.
+	 */
+	const settleTidy = async (ok: boolean) => {
+		const t = tidyRun;
+		if (!t) return;
+		tidyRun = undefined;
+		try {
+			if (ok) {
+				if (!(await finishTidy(t.dirs, t.id))) notify("autolearn: 정리 기록의 소유권이 다른 실행으로 넘어가 검토 항목을 확정하지 않았습니다.", "warning");
+			} else await abandonTidy(t.dirs, t.id);
+		} catch (e) {
+			notify(`autolearn: 정리 기록을 마무리하지 못했습니다. 제한 시간(${TIDY_LEASE_MS / 60_000}분) 뒤에 다시 정리할 수 있습니다: ${e instanceof Error ? e.message : String(e)}`, "warning");
+		}
 	};
 
 	const text = (t: string) => [{ type: "text" as const, text: t }];
@@ -616,8 +741,10 @@ export default function autolearn(pi: ExtensionAPI) {
 	const refresh = (): boolean => {
 		try {
 			cfg = loadConfig(configPath());
+			cfgError = undefined;
 		} catch (e) {
-			state = { kind: "off", ruled: false, reason: `설정 파일을 읽을 수 없음: ${e instanceof Error ? e.message : String(e)}` };
+			cfgError = `설정 파일을 읽을 수 없음: ${e instanceof Error ? e.message : String(e)}`;
+			state = { kind: "off", ruled: false, reason: cfgError };
 			syncActiveTools();
 			return false;
 		}
@@ -696,6 +823,8 @@ export default function autolearn(pi: ExtensionAPI) {
 			if (ctx.hasUI) ctx.ui.notify(message, level);
 		};
 		capturing = false;
+		tidyRun = undefined;
+		tidyStarting = false;
 		midRun = false;
 		armed = false;
 		captured = false;
@@ -746,6 +875,8 @@ export default function autolearn(pi: ExtensionAPI) {
 	pi.on("session_shutdown", async () => {
 		generation++;
 		await finishHeadless("실행이 끝나기 전에 pi가 종료됨");
+		// A tidy turn cut off by the exit is not a success: its findings must come back.
+		await settleTidy(false);
 	});
 
 	pi.registerTool({
@@ -870,27 +1001,35 @@ export default function autolearn(pi: ExtensionAPI) {
 		if (!cfg.autoTidy || Date.now() - lastAudit < AUDIT_EVERY_MS) return;
 		lastAudit = Date.now();
 		try {
-			const findings = await dueFindings();
-			if (!findings) return;
+			const due = await dueFindings(false);
+			if (!due || "busy" in due) return;
+			// The session may have gone on (a prompt, a compaction capture) while the claim was being written.
+			if (capturing) {
+				await settleTidy(false);
+				return;
+			}
 			capturing = "tidy";
-			ctx.ui.notify(`autolearn: 교훈 ${findings.length}건을 정리하는 턴을 실행합니다.`, "info");
+			ctx.ui.notify(`autolearn: 교훈 ${due.findings.length}건을 정리하는 턴을 실행합니다.`, "info");
 			return {
-				entries: [...event.entries, { type: "custom_message", customType: "autolearn-tidy", content: tidyPrompt(findings), display: false }],
+				entries: [...event.entries, { type: "custom_message", customType: "autolearn-tidy", content: tidyPrompt(due.findings), display: false }],
 				continue: true,
 			};
 		} catch (e) {
 			capturing = false;
+			await settleTidy(false);
 			ctx.ui.notify(`autolearn: 교훈 정리를 확인하지 못했습니다: ${e instanceof Error ? e.message : String(e)}`, "warning");
 		}
 	});
 	pi.on("agent_start", () => {
 		armed = false;
 	});
-	pi.on("agent_settled", async () => {
+	pi.on("agent_settled", async (event) => {
+		const aborted = (event as { aborted?: boolean } | undefined)?.aborted === true;
 		if (headless) {
-			await finishHeadless();
+			await finishHeadless(aborted && !headless.timedOut ? "중단됨" : undefined);
 			return;
 		}
+		if (aborted && tidyRun) tidyRun.aborted = true;
 		toolCalls = 0;
 		// A compactor's settle handler may have requested a capture turn just before this one ran.
 		if (!armed) finishCapture();
@@ -943,26 +1082,45 @@ export default function autolearn(pi: ExtensionAPI) {
 	});
 
 	/**
-	 * Findings for an automatic tidy run, or undefined when none is due. Claims the run (shared with
-	 * other sessions and hosts through the vault) before returning, so it starts at most once a day.
+	 * Findings for a tidy run (automatic, or on request with `force`), with the run claimed in the vault, or
+	 * `{ busy }` when another run is live or this one is no longer due once the file is read under its lock.
+	 * The claim is shared with other sessions and hosts through the vault, so a run starts at most once a day;
+	 * it counts as reviewed only when `settleTidy` confirms a success. Undefined when nothing is due.
 	 */
-	const dueFindings = async (force = false): Promise<Finding[] | undefined> => {
+	const dueFindings = async (force: boolean): Promise<{ findings: Finding[] } | { busy: string } | undefined> => {
 		const s = on();
 		const read = s && checkDirs(s.vaultPath, s.dir)?.dir;
 		if (!s || !read) return undefined;
 		// A folder with a scheduled tidy is tidied by its owner's timer, not inside working sessions.
 		if (!force && readSchedule(read)) return undefined;
-		const state = readTidyState(read);
-		if (!force && !tidyDue(state)) return undefined;
-		const notes = readNotes(read);
-		const tv = await tidyVectors(read, notes, { embedding: () => connectEmbedding(pi), wait: false, child });
-		const reviewed = new Set(state?.reviewed);
-		const all = auditLessons(notes, new Date(), { vectors: "vectors" in tv ? tv.vectors : undefined, reviewed });
-		// A tidy run on request also shows big notes and small topics it showed before, but not reviewed pairs.
-		const findings = force ? all.filter((f) => f.kind !== "similar" || !reviewed.has(findingKey(f))) : pendingFindings(all, state);
-		if (!findings.length) return undefined;
-		await claimTidy(await prepareDirs(s.vaultPath, s.dir), hostName(cfg), all, new Date(), stillReviewed(notes, state?.reviewed ?? []));
-		return findings;
+		if (tidyRun || tidyStarting) return force ? { busy: "이 세션의 정리가 아직 끝나지 않았습니다." } : undefined;
+		if (!force && autoTidyWait(readTidyFile(read))) return undefined;
+		tidyStarting = true;
+		try {
+			const state = readTidyState(read);
+			const notes = readNotes(read);
+			const tv = await tidyVectors(read, notes, { embedding: () => connectEmbedding(pi), wait: false, child });
+			const reviewed = new Set(state?.reviewed);
+			const all = auditLessons(notes, new Date(), { vectors: "vectors" in tv ? tv.vectors : undefined, reviewed });
+			// A tidy run on request also shows big notes and small topics it showed before, but not reviewed pairs.
+			const findings = force ? all.filter((f) => f.kind !== "similar" || !reviewed.has(findingKey(f))) : pendingFindings(all, state);
+			if (!findings.length) return undefined;
+			const dirs = await prepareDirs(s.vaultPath, s.dir);
+			const id = newTidyId();
+			const got = await startTidy(dirs, {
+				id,
+				host: hostName(cfg),
+				kind: force ? "manual" : "auto",
+				keys: reviewedKeys(all, stillReviewed(notes, state?.reviewed ?? [])),
+				// Judged again on the latest file under the lock: a run on another host may have finished meanwhile.
+				eligible: force ? undefined : (raw) => (parseSchedule(raw.schedule) ? "예약 정리가 설정됨" : autoTidyWait(raw)),
+			});
+			if (!got.ok) return { busy: got.reason };
+			tidyRun = { id, dirs, answered: false, aborted: false };
+			return { findings };
+		} finally {
+			tidyStarting = false;
+		}
 	};
 
 	/** This project's topic, keeping a legacy `proj-<slug>` name while only that one exists in the vault. */
@@ -974,6 +1132,26 @@ export default function autolearn(pi: ExtensionAPI) {
 	const currentTopic = (): string => projectTopic(root, cfg.projectTopics, topicsInVault());
 	/** The topic `/autolearn topic default` goes back to: what the project gets without a stored name. */
 	const defaultTopic = (): string => projectTopic(root, {}, topicsInVault());
+
+	const claimLine = (c: TidyClaim) =>
+		`${c.host} (${c.kind}) ${c.at}부터${claimLive(c) ? "" : " — 끊긴 것으로 보여 다음 정리가 이어받음"}`;
+	/**
+	 * Whether the scheduled runs of the folders this host owns will really run. While autolearn is off
+	 * (or its settings cannot be read) they do not, not even a forced `schedule run`, and the timers
+	 * are left as they are.
+	 */
+	const scheduledRunLines = (): string[] => {
+		const host = hostName(cfg);
+		const off = cfgError ?? (cfg.enabled ? undefined : "autolearn이 꺼져 있음");
+		const out: string[] = [];
+		for (const f of knownFolders()) {
+			const sc = readSchedule(f.dir);
+			if (!sc) continue;
+			const verdict = off ? `실행하지 않음 — ${off} (강제 실행과 임베딩 포함)` : sc.owner === host ? "이 기기가 담당, 예약 시각에 실행함" : `담당 아님 (담당 ${sc.owner})`;
+			out.push(`scheduled run: ${f.vault}/${f.folder}: ${verdict}`);
+		}
+		return out;
+	};
 
 	const status = (): string => {
 		const lines = [`project: ${root}`];
@@ -999,6 +1177,9 @@ export default function autolearn(pi: ExtensionAPI) {
 		if (read) lines.push(`last tidy: ${tidy ? `${tidy.last} (${tidy.host})` : "never"}`);
 		const sc = read ? readSchedule(read) : undefined;
 		if (sc) lines.push(`scheduled tidy: ${scheduleLine(sc)}`);
+		const claim = read ? readTidyClaim(read) : undefined;
+		if (claim) lines.push(`tidy running: ${claimLine(claim)}`);
+		lines.push(...scheduledRunLines());
 		const copies = read ? findConflictCopies(read) : [];
 		if (copies.length) lines.push(`sync conflict copies (merge by hand):`, ...conflictLines(copies));
 		if (cfg.legacyLessonsDir) lines.push("v1 설정 `lessonsDir`는 쓰지 않습니다. rules/projects로 vault를 정합니다.");
@@ -1054,6 +1235,8 @@ export default function autolearn(pi: ExtensionAPI) {
 				lines.push(`로그: ${timerSpec(f, sc).log}`);
 			}
 		} else lines.push(`이 기기: 담당 아님 (담당 ${sc.owner})`);
+		const running = readTidyClaim(f.dir);
+		if (running) lines.push(`진행 중인 정리: ${claimLine(running)}`);
 		const runs = readRuns(f.dir);
 		if (runs.length) lines.push("최근 실행:", ...runs.slice(-5).reverse().map((r) => `- ${runSummary(r)}`));
 		if (overdue(sc, runs, new Date())) lines.push(`경고: ${OVERDUE_DAYS}일 넘게 끝난 실행이 없음`);
@@ -1196,6 +1379,11 @@ export default function autolearn(pi: ExtensionAPI) {
 	const startNow = (f: Folder) => {
 		const sc = readSchedule(f.dir);
 		if (!sc) return;
+		const off = unattendedOff();
+		if (off) {
+			notify(`autolearn: ${off}. 꺼져 있는 동안은 따로 실행하는 정리도 하지 않습니다.`, "warning");
+			return;
+		}
 		const spec = timerSpec(f, sc);
 		fs.mkdirSync(path.dirname(spec.log), { recursive: true });
 		const out = fs.openSync(spec.log, "a");
@@ -1362,14 +1550,24 @@ export default function autolearn(pi: ExtensionAPI) {
 						ctx.ui.notify("에이전트가 작업 중입니다. 끝난 뒤에 다시 실행하세요.", "warning");
 						return;
 					}
-					const findings = await dueFindings(true);
-					if (!findings) {
+					const due = await dueFindings(true);
+					if (!due) {
 						ctx.ui.notify("정리할 교훈이 없습니다.", "info");
 						return;
 					}
+					if ("busy" in due) {
+						ctx.ui.notify(`정리를 시작하지 않았습니다: ${due.busy}`, "warning");
+						return;
+					}
+					// The agent may have started (or a capture turn begun) while the claim was being written.
+					if (!ctx.isIdle() || capturing) {
+						await settleTidy(false);
+						ctx.ui.notify("에이전트가 작업 중입니다. 끝난 뒤에 다시 실행하세요.", "warning");
+						return;
+					}
 					capturing = "tidy";
-					ctx.ui.notify(`autolearn: 교훈 ${findings.length}건을 정리하는 턴을 실행합니다.`, "info");
-					pi.sendMessage({ customType: "autolearn-tidy", content: tidyPrompt(findings), display: false }, { triggerTurn: true });
+					ctx.ui.notify(`autolearn: 교훈 ${due.findings.length}건을 정리하는 턴을 실행합니다.`, "info");
+					pi.sendMessage({ customType: "autolearn-tidy", content: tidyPrompt(due.findings), display: false }, { triggerTurn: true });
 					return;
 				} else if (verb === "schedule") {
 					await scheduleCommand(arg, ctx);
