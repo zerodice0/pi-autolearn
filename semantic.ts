@@ -289,10 +289,17 @@ export async function tidyVectors(
 			const cached = cachedTidyVectors(dir, notes, api.status().info);
 			return cached ? { vectors: cached } : { reason: "하위 에이전트는 캐시에 있는 벡터만 씀" };
 		}
-		// A one-word query tells the server's model and document format, which key the cache.
-		const probe = await api.embedQueries(["lesson"]);
-		if (!probe) return { reason: api.statusLine() };
-		const info = probe.info;
+		// The server's model and document format key the cache. A provider with `serverInfo` answers without
+		// embedding anything and, unlike a query, never opens the first-use address question during a tidy:
+		// no answer then means no vectors. An older provider lacks the method, so it is asked with a
+		// one-word query as before. The method's absence is told apart from its returning `undefined`.
+		let info: EmbeddingInfo | undefined;
+		if (typeof api.serverInfo === "function") {
+			info = await api.serverInfo();
+		} else {
+			info = (await api.embedQueries(["lesson"]))?.info;
+		}
+		if (!info) return { reason: api.statusLine() };
 		const docs = lessonDocs(notes, info);
 		const vectors = readVectorCache(dir, info);
 		const missing = docs.filter((d) => !vectors.has(d.key));

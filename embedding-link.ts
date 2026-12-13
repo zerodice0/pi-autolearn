@@ -69,15 +69,19 @@ export interface EmbedResult {
 }
 
 export interface EmbedOptions {
-	/** Timeout of each request, instead of `timeoutMs` from the settings (document batches are slower than a query). */
+	/**
+	 * Timeout of each request, instead of `timeoutMs` from the settings (document batches are slower than a query).
+	 * A value that is not a positive finite number counts as not given.
+	 */
 	timeoutMs?: number;
 	/**
 	 * Overall deadline in milliseconds for the whole call. Defaults to the settings' `timeoutMs` for
 	 * `embedQueries` and to no deadline for `embedDocuments`. A caller that must answer within the
-	 * settings' `timeoutMs` passes what is left of its budget here.
+	 * settings' `timeoutMs` passes what is left of its budget here. Running out of it is not held against
+	 * the server; zero or less sends nothing and returns `undefined`. A value that is not finite counts as not given.
 	 */
 	deadlineMs?: number;
-	/** Documents per request, at most `maxBatch`. */
+	/** Documents per request, at most `maxBatch`. A value that is not a positive finite number counts as not given. */
 	batch?: number;
 }
 
@@ -100,6 +104,13 @@ export interface EmbeddingApi {
 	statusLine(status?: EmbeddingStatus): string;
 	/** Contact the server now unless it is being left alone, so a status display is current. */
 	probe(): Promise<EmbeddingStatus>;
+	/**
+	 * The server's model, dimensions and document format without embedding anything (a recent answer, or
+	 * `GET /health`), for keying a vector cache before any search. Unlike `embedQueries` it never opens the
+	 * first-use question. `undefined` when the server cannot be used. Added after the first release of
+	 * version 1, so an older provider lacks it: check that it exists before calling it.
+	 */
+	serverInfo?(opts?: { deadlineMs?: number }): Promise<EmbeddingInfo | undefined>;
 	/** Embed search queries. Overall deadline `opts.deadlineMs`, default the settings' `timeoutMs`. */
 	embedQueries(texts: string[], opts?: EmbedOptions): Promise<EmbedResult | undefined>;
 	/** Embed documents. `opts.deadlineMs` is what is left of the caller's budget; without it there is no overall deadline. */

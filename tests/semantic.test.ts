@@ -675,6 +675,97 @@ test("tidy: without a provider, or with the server off, the tidy says why and us
 	expect(off.docTitles).toEqual([]);
 });
 
+/** The fake provider as a newer one: it has `serverInfo`, which answers like the real one (`undefined` without a usable address). */
+function withServerInfo(fake: ReturnType<typeof fakeEmbedding>) {
+	const infoCalls: ({ deadlineMs?: number } | undefined)[] = [];
+	const api: EmbeddingApi = {
+		...fake.api,
+		serverInfo: async (options) => {
+			infoCalls.push(options);
+			if (fake.settings.mode === "on" && fake.settings.url && !fake.settings.invalid && fake.status.state === "ok") return { ...fake.info };
+		},
+	};
+	return { api, infoCalls };
+}
+
+test("tidy: a provider with serverInfo and no address gives no vectors and never asks the address question", async () => {
+	seed();
+	const fake = fakeEmbedding({ url: "" });
+	const { api, infoCalls } = withServerInfo(fake);
+	const notes = readNotes(dir);
+	for (const wait of [false, true]) {
+		const r = await tidyVectors(dir, notes, { embedding: () => api, wait });
+		expect("reason" in r && r.reason).toBe(api.statusLine());
+	}
+	expect(infoCalls.length).toBe(2);
+	// embedQueries is what opens the first-use question: it must not be called, and nothing is embedded or saved.
+	expect(fake.queryCalls).toEqual([]);
+	expect(fake.docCalls).toEqual([]);
+	expect(pendingBuild(dir)).toBeUndefined();
+	expect(fs.existsSync(`${cacheBase(dir)}.json`)).toBe(false);
+});
+
+test("tidy: a provider with serverInfo keys the cache from it, without a query", async () => {
+	seed();
+	const fake = fakeEmbedding();
+	const { api, infoCalls } = withServerInfo(fake);
+	const notes = readNotes(dir);
+	const waited = await tidyVectors(dir, notes, { embedding: () => api, wait: true });
+	expect("vectors" in waited && waited.vectors.length).toBe(4);
+	expect(infoCalls.length).toBe(1);
+	expect(fake.queryCalls).toEqual([]);
+	expect(fake.docTitles).toHaveLength(4);
+	// The same cache answers a later tidy that does not wait.
+	const cached = await tidyVectors(dir, notes, { embedding: () => api, wait: false });
+	expect("vectors" in cached && cached.vectors.length).toBe(4);
+	expect(fake.docTitles).toHaveLength(4);
+	expect(fake.queryCalls).toEqual([]);
+	// A session that does not wait starts the background build with the info from serverInfo.
+	fs.rmSync(`${cacheBase(dir)}.json`, { force: true });
+	const quick = await tidyVectors(dir, notes, { embedding: () => api, wait: false });
+	expect("reason" in quick && quick.reason).toBe("교훈 4개의 벡터가 아직 없음");
+	await pendingBuild(dir);
+	expect(fake.docTitles).toHaveLength(8);
+	expect(fake.queryCalls).toEqual([]);
+});
+
+test("tidy: a provider with serverInfo that cannot answer says why; a child still does not call it", async () => {
+	seed();
+	const fake = fakeEmbedding();
+	fake.status.state = "unreachable";
+	fake.status.error = "서버에 연결할 수 없음";
+	const { api, infoCalls } = withServerInfo(fake);
+	const notes = readNotes(dir);
+	expect(await tidyVectors(dir, notes, { embedding: () => api, wait: true })).toEqual({ reason: "서버에 연결할 수 없음" });
+	expect(fake.queryCalls).toEqual([]);
+	const child = await tidyVectors(dir, notes, { embedding: () => api, wait: true, child: true });
+	expect("reason" in child).toBe(true);
+	expect(infoCalls.length).toBe(1);
+});
+
+test("tidy: an older provider without serverInfo is still probed with a one-word query", async () => {
+	seed();
+	const fake = fakeEmbedding();
+	expect("serverInfo" in fake.api).toBe(false);
+	const notes = readNotes(dir);
+	const r = await tidyVectors(dir, notes, { embedding: () => fake.api, wait: true });
+	expect("vectors" in r && r.vectors.length).toBe(4);
+	expect(fake.queryCalls.length).toBe(1);
+});
+
+test("search: with a provider that has serverInfo the query is still embedded and ranks by meaning", async () => {
+	seed();
+	const fake = fakeEmbedding();
+	const { api, infoCalls } = withServerInfo(fake);
+	const first = await search(() => api, { query: "automobile" });
+	await pendingBuild(dir);
+	const second = await search(() => api, { query: "automobile" });
+	expect(first).toContain("검색 방식: ");
+	expect(second).toContain("검색 방식: 의미 검색");
+	expect(fake.queryCalls.length).toBe(2);
+	expect(infoCalls).toEqual([]);
+});
+
 test("tidy: a subagent child uses cached vectors only and never embeds or writes the cache", async () => {
 	seed();
 	const fake = fakeEmbedding();
