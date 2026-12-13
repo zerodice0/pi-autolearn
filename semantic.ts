@@ -10,7 +10,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { EMBEDDING_MISSING, type EmbeddingApi, type EmbeddingInfo } from "./embedding-link.ts";
 import { type LockFile, tryLockFile, withFileLockSync } from "./lockfile.ts";
 import {
-	type Lesson, type Note, type SearchAnswer, SEARCH_LEGACY_LIMIT, SEARCH_MAX_BYTES, readNotes, requestedSearchLimit, searchLessonsDetail, searchLimit, searchTopic, show, truncateBytes, wholeBlocks,
+	type Lesson, type Note, REFERENCE_NOTICE, type SearchAnswer, SEARCH_LEGACY_LIMIT, SEARCH_MAX_BYTES, readNotes, requestedSearchLimit, searchLessonsDetail, searchLimit, searchTopic, show, truncateBytes, wholeBlocks,
 } from "./lessons.ts";
 
 /** Lessons that are embedded inside a search; more than this are filled in the background. */
@@ -391,7 +391,7 @@ async function semanticAnswer(
 		const top = ranked.slice(0, n);
 		const head = `검색 방식: 의미 검색 (${query.info.model}) · 교훈 ${scoped.length}개 중 ${top.length}개 표시`;
 		const blocks = top.map((t) => show(scoped[t.index].topic, scoped[t.index].lesson));
-		const text = truncateBytes(`${head}\n\n${blocks.join("\n\n")}`, SEARCH_MAX_BYTES);
+		const text = truncateBytes(`${head}\n${REFERENCE_NOTICE}\n\n${blocks.join("\n\n")}`, SEARCH_MAX_BYTES);
 		return { text, returned: wholeBlocks(blocks, text) };
 	};
 	const { text, returned } = render(limit);

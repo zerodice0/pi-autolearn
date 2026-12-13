@@ -8,6 +8,9 @@ pi-autolearn은 에이전트가 작업 중에 알게 된 교훈을 Obsidian vaul
 - 교훈은 `<vault>/<folder>/topics/<topic>.md`에 주제별로 모입니다. 큰 주제는 `topics/<group>/<name>.md` 하위 주제로 나눠 폴더 하나에 묶을 수 있습니다(주제 이름 `<group>/<name>`). 확장은 기록할 때마다 사람이 읽는 목차인 `<vault>/<folder>/AUTOLEARN.md`를 다시 만듭니다. 목차에는 최근 교훈 15개와 공통·프로젝트 주제 표만 들어가므로, 교훈이 늘어도 목차는 주제 수만큼만 커집니다.
 - 여러 호스트가 Syncthing 등으로 vault를 공유하면 `<folder>/AUTOLEARN.md`를 동기화에서 빼세요(각 호스트의 `.stignore`에 `lessons/AUTOLEARN.md`처럼 교훈 폴더 경로로 추가). 목차는 각 호스트가 세션 시작과 프롬프트 때 노트에서 다시 만들고, 내용이 바뀔 때만 씁니다. 남아 있는 목차 충돌 사본(`AUTOLEARN.sync-conflict-*.md`, `INDEX.sync-conflict-*.md`)은 확장이 지웁니다. 노트의 충돌 사본은 지우지 않고 경고만 합니다. 자세한 내용은 [명세의 10절](docs/LESSONS.md#10-autolearnmd)에 있습니다.
 - 지운 교훈과 `replace`로 덮어쓴 옛 본문은 `<vault>/<folder>/archive/<topic>.md`에 남습니다(메타 줄 끝에 `지움 <날짜>` 또는 `고침 <날짜>`). 보관함은 검색, 주제 목록과 목차에 나오지 않습니다. 보관함의 코드 블록이 닫히지 않은 상태에서 교훈을 덧붙이면 새 항목도 코드로 표시됩니다. 이때는 보관이 필요한 `replace`와 `delete` 요청을 거부하고 원본을 그대로 둡니다.
+- 교훈은 사용자의 지시나 상위 규칙이 아니라 과거 세션이 남긴 참고 자료입니다. 검색 결과와 시스템 프롬프트가 이를 밝히고, 메타 줄에는 처음 기록한 프로젝트와 호스트가 나옵니다. 자동 캡처나 자동 정리가 쓴 교훈에는 메타 줄 끝에 `자동 캡처`, `자동 정리`가 붙습니다.
+- 비밀 값(API 키, 토큰, 비밀번호, 개인 키 등)처럼 보이는 글은 기록하기 전에 거부합니다. 커밋 해시, 자리 표시(`<token>`), 환경 변수 이름은 통과합니다. 이미 있는 노트와 보관함은 `/autolearn scan`으로 점검합니다.
+- 노트를 옮기거나 합칠 때 받는 파일(대상 노트, 보관함, `AUTOLEARN.md`)은 글의 출처 파일보다 넓은 권한을 갖지 않습니다. 마지막 교훈을 옮기거나 지워도 `tags` 같은 추가 frontmatter가 있는 노트는 남깁니다.
 - 시스템 프롬프트에는 교훈 폴더 경로, 짧은 지침, 주제 목록만 넣습니다. 이 내용은 3,000자를 넘지 않습니다. 교훈 본문은 에이전트가 필요할 때 검색해서 읽습니다. 주제 목록은 현재 프로젝트의 주제, 모든 공통 주제, 다른 프로젝트의 주제 순서입니다. 공통 주제는 자리가 모자라면 설명을 줄여서라도 모두 보여 주므로, 교훈이 적은 공통 주제도 목록에서 빠지지 않습니다.
 - 교훈 기능이 켜진 프로젝트에서만 다음 도구가 활성화됩니다.
   - `lesson_search { query, topic?, limit? }`: 교훈 폴더의 노트에서 검색어와 맞는 교훈을 찾습니다. 임베딩 제공 확장을 설치하고 서버가 응답하면 뜻이 가까운 순서로(의미 검색), 아니면 검색어가 들어 있는 교훈을 모든 검색어가 든 것부터(단어 검색) 보여 줍니다. 결과의 첫 줄에 어느 방식으로 찾았는지, 단어 검색이면 그 이유가 나옵니다. 결과는 `limit`을 주지 않으면 5개, 주면 그 수(최대 20개)입니다. 검색어 없이 `topic`만 주면 그 주제의 제목 목록을 돌려줍니다. `topic`을 생략하거나 비우거나 `null`·`undefined`·`none`이라고 적으면 모든 주제에서 찾습니다. 그래서 `null`, `none`, `undefined`(대소문자 무시)는 예약어이며 그 이름으로 주제를 만들 수 없습니다(이미 있는 노트는 옮기거나 지울 수 있습니다). 설치와 설정은 [의미 검색](#의미-검색-임베딩-서버)을 참고하세요.
@@ -54,7 +57,7 @@ vault는 Obsidian 설정 파일(macOS: `~/Library/Application Support/obsidian/o
 ## 명령
 
 ```
-/autolearn [status|setup|on|off|auto on|auto off|min <n>|compact [on|off|min <n>]|capture|vault [<name>|none|ask]|default [<name>|none]|reindex|tidy [on|off]|schedule [status|set <key>=<value>…|owner <host>|run|log|install|off]|topic [<name>|default]|rename <from> <to>|group <prefix> <group> [<main>]|migrate-prefix]
+/autolearn [status|setup|on|off|auto on|auto off|min <n>|compact [on|off|min <n>]|capture|vault [<name>|none|ask]|default [<name>|none]|reindex|scan|tidy [on|off]|schedule [status|set <key>=<value>…|owner <host>|run|log|install|off]|topic [<name>|default]|rename <from> <to>|group <prefix> <group> [<main>]|migrate-prefix]
 ```
 
 - `status`: 프로젝트 루트, vault, 교훈 폴더, 주제 수, 교훈 수와 임베딩 서버 상태(`embedding:` 줄)를 보여 줍니다. 기능이 꺼져 있으면 꺼진 이유를 보여 줍니다.
@@ -66,6 +69,7 @@ vault는 Obsidian 설정 파일(macOS: `~/Library/Application Support/obsidian/o
 - `default [<name>|none]`: 기본 vault를 보여 주거나 바꿉니다. `none`이면 새 프로젝트마다 묻습니다.
 - `vault <name>`: 현재 프로젝트의 vault를 바꿉니다. `vault none`은 이 프로젝트에서 기록하지 않도록 하고, `vault ask`는 저장된 선택을 지우고 다시 묻습니다. 규칙으로 vault가 정해진 프로젝트에서는 바꿀 수 없습니다.
 - `reindex`: `AUTOLEARN.md`를 다시 만듭니다. 새 목차 형식을 바로 적용할 때 씁니다.
+- `scan`: 노트와 보관함에서 비밀 값처럼 보이는 글을 읽기만 하며 찾습니다. 파일, 교훈 번호, 곳, 종류만 보여 주고 제목·본문·값은 보여 주지 않으며, 아무것도 고치지 않습니다.
 - `schedule`: 예약 정리를 단계별로 설정합니다(교훈 폴더, 담당 기기, 시각과 요일, 작업 중 미루기, 모델과 사고 수준, 깊이와 시간 제한). `schedule status|set <key>=<value>…|owner <host>|run|log|install|off`로 확인하거나 바꿉니다. 자세한 동작은 [명세의 13절](docs/LESSONS.md#13-예약-정리)에 있습니다.
 - `topic [<name>|default]`: 이 프로젝트의 교훈을 모을 주제(또는 그룹 디렉터리) 이름을 보여 주거나 바꿉니다. 기본값은 `project-<저장소 폴더 이름>`이고, 설정의 `projectTopics`에 저장됩니다.
 - `rename <from> <to>`, `group <prefix> <group> [<main>]`, `migrate-prefix`: 주제 이름을 바꿉니다. 겹치는 이름, 심볼릭 링크·하드 링크, 닫히지 않은 코드 펜스, 합칠 교훈이 없는 옛 보관함처럼 미리 알 수 있는 문제가 하나라도 있으면 아무것도 바꾸지 않습니다. 자세한 동작은 [명세의 8절](docs/LESSONS.md#8-자동-캡처-턴과-명령)에 있습니다.

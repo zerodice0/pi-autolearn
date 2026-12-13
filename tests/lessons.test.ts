@@ -7,7 +7,7 @@ import {
 	DEFAULT_RULES, NOTE_WARN_BYTES, defaultVaultOf, TopicCache, auditLessons, buildPromptBlock, startTidy, finishTidy, newTidyId, reviewedKeys, discoverVaults, findingKey,
 	parseConfig, parseNote, pendingFindings, prepareDirs, readTidyState, renderIndex, tidyDue, titleSimilarity,
 	MEANING_PAIR_COS, closestPairs, findingLine, stillReviewed, checkDirs, defaultSearchLimit, requestedSearchLimit, searchLessonsDetail, isExclusive, isProjectTopic, listTopics, ownTopics, planGroup, planPrefixMigration, planRename, renameTopics, projectRoot, projectTopic, readNotes, recordLesson, resolveProject, searchLessons, searchLimit, searchTopic, serializeNote,
-	replacedMeta, readTidyFile, updateTidyFile, similarLessons, lessonTokens, setProjectChoice, updateConfig, vaultChoices, rebuildIndex, updateIndex, findConflictCopies, conflictLines, conflictWarning, notesSignature,
+	replacedMeta, REFERENCE_NOTICE, readTidyFile, updateTidyFile, similarLessons, lessonTokens, setProjectChoice, updateConfig, vaultChoices, rebuildIndex, updateIndex, findConflictCopies, conflictLines, conflictWarning, notesSignature,
 } from "../lessons.ts";
 import type { Note, RecordInput } from "../lessons.ts";
 
@@ -304,13 +304,13 @@ test("search: lessons with every word first, then partial matches; topic name an
 	expect(hits(both)).toEqual([
 		"### git-worktree › Atomic rename", "### shell › Atomic scripts", "### git-worktree › Atomic only", "### git-worktree › Other",
 	]);
-	expect(both).toStartWith("모든 단어 일치 2개, 일부 일치 2개 중 4개 표시\n\n### git-worktree › Atomic rename");
+	expect(both).toStartWith(`모든 단어 일치 2개, 일부 일치 2개 중 4개 표시\n${REFERENCE_NOTICE}\n\n### git-worktree › Atomic rename`);
 	expect(both.indexOf("--- 일부 단어만 일치 ---")).toBeGreaterThan(both.indexOf("### shell › Atomic scripts"));
 	expect(both.indexOf("--- 일부 단어만 일치 ---")).toBeLessThan(both.indexOf("### git-worktree › Atomic only"));
 	expect(hits(searchLessons(dir, { query: "git-worktree isolation rename" }))).toEqual([
 		"### git-worktree › Atomic rename", "### git-worktree › Other", "### git-worktree › Atomic only", "### shell › Atomic scripts",
 	]);
-	expect(searchLessons(dir, { query: "atomic" })).toStartWith("3개 중 3개 표시\n\n");
+	expect(searchLessons(dir, { query: "atomic" })).toStartWith(`3개 중 3개 표시\n${REFERENCE_NOTICE}\n\n`);
 	expect(hits(searchLessons(dir, { query: "atomic rename", topic: " SHELL " }))).toEqual(["### shell › Atomic scripts"]);
 	const noHit = searchLessons(dir, { query: "not-found" });
 	expect(hits(noHit)).toEqual([]);
@@ -326,7 +326,7 @@ test("search: a lesson worded differently still shows up, and a rare matched wor
 		lesson("Mutagen 세션은 하나만 둔다", "mutagen sync list로 세션 수를 확인한다."),
 	]);
 	const result = searchLessons(dir, { query: "mutagen 서버 재시작" });
-	expect(result).toStartWith("모든 단어 일치 0개, 일부 일치 5개 중 5개 표시\n\n--- 일부 단어만 일치 ---\n\n### tools › Mutagen 세션은 하나만 둔다");
+	expect(result).toStartWith(`모든 단어 일치 0개, 일부 일치 5개 중 5개 표시\n${REFERENCE_NOTICE}\n\n--- 일부 단어만 일치 ---\n\n### tools › Mutagen 세션은 하나만 둔다`);
 	expect(hits(result)).toHaveLength(5);
 });
 
@@ -1603,22 +1603,24 @@ test("move, delete and replace: new notes, archives and the index are never more
 	// move to a new topic: the new note is private as well.
 	await recordLesson(env, { action: "move", topic: add.topic, title: "Third", toTopic: "other-topic", description: "Other" });
 	expect(modeOf(path.join(env.dir, "topics", "other-topic.md"))).toBe(0o600);
-	// move into an existing topic keeps that note's own bits.
+	// move into an existing, wider topic: it now holds private text, so it is narrowed to the private note's bits.
 	fs.chmodSync(path.join(env.dir, "topics", "other-topic.md"), 0o644);
 	await recordLesson(env, { action: "move", topic: add.topic, title: "Second", toTopic: "other-topic" });
-	expect(modeOf(path.join(env.dir, "topics", "other-topic.md"))).toBe(0o644);
-	// the first archive file of a replace and of a delete is private; an existing one keeps its bits.
+	expect(modeOf(path.join(env.dir, "topics", "other-topic.md"))).toBe(0o600);
+	// the first archive file of a replace is private; an existing wider one is narrowed when it receives private text,
+	// and an existing narrower one keeps its bits.
 	await recordLesson(env, { action: "replace", topic: add.topic, title: add.title, body: "바뀐 본문" });
 	const archive = path.join(env.dir, "archive", `${add.topic}.md`);
 	expect(modeOf(archive)).toBe(0o600);
 	fs.chmodSync(archive, 0o640);
 	await recordLesson(env, { action: "delete", topic: add.topic, title: add.title });
-	expect(modeOf(archive)).toBe(0o640);
+	expect(modeOf(archive)).toBe(0o600);
 	// A skipped hard link must not affect the permissions of the index.
 	const ignored = path.join(env.vaultPath, "unrelated.md");
 	fs.writeFileSync(ignored, "unrelated");
 	fs.chmodSync(ignored, 0o400);
 	fs.linkSync(ignored, path.join(env.dir, "topics", "ignored.md"));
+	fs.chmodSync(path.join(env.dir, "topics", "other-topic.md"), 0o644);
 	fs.rmSync(path.join(env.dir, "AUTOLEARN.md"));
 	await rebuildIndex(await prepareDirs(env.vaultPath, env.dir));
 	expect(modeOf(path.join(env.dir, "AUTOLEARN.md"))).toBe(0o644 & ~process.umask());
