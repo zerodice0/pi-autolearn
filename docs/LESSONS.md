@@ -76,7 +76,8 @@ description: Herdr workspace·pane·worktree 운영과 CLI 사용에서 얻은 �
   ],
   "defaultVault": "notes",
   "projects": { "/home/me/workspace/side-project": "notes", "/tmp": false },
-  "projectTopics": { "/home/me/workspace/my-app-v2": "project-my-app" }
+  "projectTopics": { "/home/me/workspace/my-app-v2": "project-my-app" },
+  "embeddingVaults": { "work-docs": false }
 }
 ```
 
@@ -87,12 +88,17 @@ description: Herdr workspace·pane·worktree 운영과 CLI 사용에서 얻은 �
 - `folder`: 규칙이 정하지 않은 vault에서 쓰는 교훈 폴더 이름이다.
 - `vaults`: vault 이름과 경로를 직접 지정한다. Obsidian 앱이 없는 호스트에서 쓴다. 같은 이름이 자동 탐색 결과에도 있으면 이 값이 이긴다.
 - `rules`: 프로젝트 루트가 `prefix`(맨 앞 `~`는 홈 디렉터리로 바꾼다) 아래에 있으면 그 vault와 folder를 쓴다.
+  - 규칙은 위에서부터 보고 **처음 맞는 규칙 하나**만 쓴다. 더 구체적인 규칙이어도 뒤에 있으면 앞의 넓은 규칙에 가려진다.
+  - 경로는 모두 같은 방식으로 정규화해 비교한다: `~` 펼치기, 끝의 `/` 제거, 심볼릭 링크 해석(아직 없는 디렉터리는 존재하는 가장 가까운 상위 디렉터리를 해석한 뒤 나머지 이름을 붙인다). `projects`·`projectTopics`의 키도 같다. 같은 위치를 다르게 적은 키가 여럿이면 프로젝트 루트와 글자가 같은 키, 없으면 먼저 나온 키를 쓴다. `/autolearn setup`과 `/autolearn vault`·`topic`이 값을 저장할 때는 같은 위치의 다른 표기를 모두 지운다.
+  - 절대 경로나 `~`로 시작하지 않는 `prefix`(상대 경로)는 어떤 프로젝트에도 맞지 않는다. 실행한 디렉터리마다 뜻이 달라지기 때문이다.
+  - 설정 화면과 `/autolearn status`는 앞 규칙에 가려져 적용되지 않는 규칙, 앞의 좁은 규칙이 먼저 적용되는 하위 경로가 있는 규칙(참고), 상대 prefix, 없는 vault, 올바르지 않은 folder, 같은 프로젝트를 가리키는 중복 키를 경고하고, 현재 프로젝트에 적용되는 규칙(과 가려진 규칙)을 보여 준다.
   - 이런 프로젝트에는 vault를 묻지 않는다.
   - `exclusive: true`인 vault는 규칙에 맞지 않는 프로젝트의 선택지에 넣지 않는다. `projects`에 직접 적혀 있어도 쓰지 않는다.
   - 기본으로 들어 있는 규칙은 없다. 설정 파일에 `rules`가 없으면 규칙 없이 동작한다.
 - `projects`: 프로젝트 루트마다 고른 vault 이름을 저장한다. `false`는 이 프로젝트에서 기록하지 않는다는 뜻이다.
-- `defaultVault`: 규칙도 `projects` 값도 없는 프로젝트가 쓰는 vault다. 처음 vault를 물을 때 고른 값이 여기에 저장되므로, 한 호스트에서는 한 번만 묻는다. `false`면 기본값 없이 새 프로젝트마다 묻는다. 이 키가 없으면 `projects`에 저장된 vault가 한 가지뿐일 때 그 vault를 기본값으로 본다(이전 설정과의 호환).
+- `defaultVault`: 규칙도 `projects` 값도 없는 프로젝트가 쓰는 vault다. 값이 없을 때 처음 vault를 물어 고른 값이 여기에 저장되므로, 한 호스트에서는 한 번만 묻는다. `false`면 기본값 없이 새 프로젝트마다 묻고, 고른 vault(나 「기록하지 않음」)는 그 프로젝트의 `projects`에만 저장하며 `defaultVault`는 `false`로 남는다. 이 키가 없으면 `projects`에 저장된 vault가 한 가지뿐일 때 그 vault를 기본값으로 본다(이전 설정과의 호환).
 - `projectTopics`: 프로젝트 루트마다 프로젝트 주제(또는 그룹 디렉터리) 이름을 정한다. 값은 이름 하나(`[a-z0-9][a-z0-9-]{0,47}`, 예약어 `null`·`none`·`undefined` 제외)여야 하고, 맞지 않는 값은 무시한다. 값이 없으면 `project-<프로젝트 슬러그>`를 쓴다(이행 기간의 예외는 2절). 저장소 이름이 바뀌거나 여러 저장소가 한 주제를 같이 쓸 때 정한다. `/autolearn topic <name>`으로 바꿀 수 있다.
+- `embeddingVaults`: vault 이름(또는 디렉터리 경로)마다 그 vault의 교훈을 임베딩 서버로 보낼지 정한다. 키가 없으면 보낸다(이 키가 생기기 전 설정과 같다). `false`면 그 vault의 검색, 자동·예약 정리, 정리 미리보기, 백그라운드 벡터 계산이 서버에 아무것도 보내지 않고 단어 검색만 쓰며, 이미 있는 벡터 캐시도 쓰지 않는다(캐시 파일은 지우지 않는다). 판단은 이름이 아니라 디렉터리로 한다. 같은 디렉터리를 가리키는 다른 이름 중 하나라도 `false`면 꺼지고, 경로 키는 그 아래의 vault를 모두 끈다. 값은 요청마다 설정 파일에서 다시 읽으므로 바꾸면 다음 요청부터 적용되고, 진행 중인 백그라운드 계산은 지금 배치를 마친 뒤 멈춘다. 설정 파일을 읽을 수 없으면 보내지 않는다. 이름을 바꾸거나 지워 어느 vault도 가리키지 않게 된 `false` 항목은 경고로 보여 준다. 불리언이 아닌 값은 무시한다.
 - 확장은 이 파일을 다시 쓸 때 모르는 키를 지우지 않는다.
 - 쓰기는 `<파일>.lock` 잠금 파일(프로세스 번호를 적고, 10초 넘게 그대로면 주인이 죽은 낡은 잠금으로 보고 넘겨받으며, 5초 안에 잡지 못하면 쓰기를 포기하고 오류를 알린다)을 잡고 임시 파일에 쓴 뒤 rename한다. 파일이 올바른 JSON이 아니면 덮어쓰지 않는다. `/autolearn setup`(8절)이 쓰는 모든 쓰기가 이 경로를 지난다.
 - 임베딩 서버는 제공 확장의 `/embedding setup`에서 설정한다(14절).
@@ -107,8 +113,8 @@ description: Herdr workspace·pane·worktree 운영과 CLI 사용에서 얻은 �
 2. 규칙에 맞으면 규칙의 vault를 쓴다.
 3. `projects`에 값이 있으면 그 값을 쓴다.
 4. 없으면 기본 vault(`defaultVault`, 4절)를 쓴다. exclusive vault는 기본값이 될 수 없다.
-5. 기본 vault도 없고 UI가 있으면(`ctx.hasUI`) 세션이 시작할 때 한 번 묻는다. 선택지는 찾은 vault 이름들(exclusive vault 제외)과 「이 프로젝트에서는 기록하지 않음」이다. vault를 고르면 `defaultVault`에 저장해 이후 모든 프로젝트에 쓰고, 「기록하지 않음」을 고르면 이 프로젝트만 `projects`에 `false`로 저장한다. 사용자가 선택을 취소하면 저장하지 않고 이번 세션에서만 끈다.
-6. UI가 없으면(print 모드, 서브에이전트) 묻지 않는다. 2~4번에서 vault가 정해지지 않은 프로젝트는 교훈 기능이 꺼지고, 이미 정해진 프로젝트는 UI 없이도 켜진다. UI가 없을 때는 자동 캡처 턴을 실행하지 않는다.
+5. 기본 vault도 없고 UI가 있으면(`ctx.hasUI`) 세션이 시작할 때 한 번 묻는다. 선택지는 찾은 vault 이름들(exclusive vault 제외)과 「이 프로젝트에서는 기록하지 않음」이다. vault를 고르면 `defaultVault`에 저장해 이후 모든 프로젝트에 쓰고, 「기록하지 않음」을 고르면 이 프로젝트만 `projects`에 `false`로 저장한다. `defaultVault`가 `false`이면 프로젝트마다 묻고 고른 vault도 그 프로젝트의 `projects`에만 저장한다. 사용자가 선택을 취소하면 저장하지 않고 이번 세션에서만 끈다.
+6. UI가 없으면(print 모드, 서브에이전트) 묻지 않는다. 2~4번(규칙, `projects`, 기본 vault)으로 vault가 정해진 프로젝트는 UI 없이도 켜지고, 정해지지 않은 프로젝트(`defaultVault`도 없거나 `false`)는 교훈 기능이 꺼진다. UI가 없을 때는 자동 캡처 턴을 실행하지 않는다.
 7. 고른 vault의 경로를 찾을 수 없으면 기능을 끄고 `/autolearn status`에서 이유를 보여 준다.
 
 vault는 다음 위치에서 찾는다. vault 이름은 경로의 마지막 디렉터리 이름이다.
@@ -185,10 +191,11 @@ vault는 다음 위치에서 찾는다. vault 이름은 경로의 마지막 디�
   - `status`: 프로젝트 루트, vault, 교훈 폴더, 주제 수, 교훈 수, 꺼진 이유, 마지막 자동 정리 시각, 직전 캡처 뒤의 도구 호출 수, 노트의 동기화 충돌 사본을 보여 준다.
   - `setup`: 모든 영속 설정을 고치는 메뉴다. UI가 있는 세션에서만 쓴다.
     - 첫 화면에 항목과 현재 값이 나오고, 항목을 고르면 그 항목을 고친 뒤 첫 화면으로 돌아온다. 마지막 항목 「닫기」나 Esc로 끝낸다. 항목 안에서 `← 뒤로`나 빈 입력은 바꾸지 않고 돌아오고, Esc는 화면 전체를 닫는다.
-    - 항목: `enabled`, `autoContinue`, `autoTidy`, `minToolCalls`, `compactCapture`, `compactMinToolCalls`, `host`, `folder`, `vaults`(추가·경로 바꾸기·삭제), `rules`(추가, 접두 경로·vault·folder·`exclusive` 고치기, 삭제), 이 프로젝트의 vault(`projects`), `defaultVault`, 이 프로젝트의 주제(`projectTopics`), 예약 정리(`schedule` 마법사를 연다). 임베딩 검색은 메뉴 항목이 아니라 `/embedding setup` 안내 줄로 표시한다.
+    - 항목: `enabled`, `autoContinue`, `autoTidy`, `minToolCalls`, `compactCapture`, `compactMinToolCalls`, `host`, `folder`, `vaults`(추가·경로 바꾸기·삭제), `rules`(추가, 접두 경로·vault·folder·`exclusive` 고치기, 삭제; 화면 제목에 현재 프로젝트에 적용되는 규칙과 경고를 보여 준다), 이 프로젝트의 vault(`projects`), `defaultVault`, 이 프로젝트의 주제(`projectTopics`), 임베딩 전송(vault별 켜기·끄기, `embeddingVaults`), 예약 정리(`schedule` 마법사를 연다). 임베딩 서버 주소와 켜기·끄기는 메뉴 항목이 아니라 `/embedding setup` 안내 줄로 표시한다.
+    - 임베딩 전송 화면은 무엇을 보내는지(14절), 서버가 로컬인지 원격인지, vault별 켜짐·꺼짐을 보여 주고 vault를 고르면 바꾼다. 다른 이름이나 경로 키 때문에 꺼진 vault는 그 이유를 보여 주고 이 화면에서는 켜지 않는다.
     - 값은 설정을 읽을 때와 기존 명령과 같은 기준으로 검사한다. 정수는 0 이상의 안전한 정수, `host`는 `[A-Za-z0-9][A-Za-z0-9._-]{0,62}`, `folder`와 규칙의 folder는 폴더 이름 하나(점으로 시작하지 않는다), 주제는 소문자로 바꾼 뒤 `[a-z0-9][a-z0-9-]{0,47}`, 경로는 절대 경로나 `~`로 시작하는 존재하는 디렉터리, 규칙의 접두 경로는 절대 경로이며 겹치지 않는다. 맞지 않으면 이유를 보여 주고 그 항목에 머문다.
     - 규칙이 정한 프로젝트에서는 이 프로젝트의 vault를 바꿀 수 없고, `exclusive` vault는 기본 vault와 프로젝트 선택지에 넣지 않는다. 쓰는 곳이 남은 vault를 지우려면 그 위치를 보여 주고 확인을 받는다.
-  - `status`는 `embedding:` 줄도 보여 준다(연결됨·꺼짐·주소 없음·연결할 수 없음 등). 제공 확장이 없으면 `embedding: 임베딩 확장(pi-embedding-gemma2)을 찾지 못함`을 표시한다.
+  - `status`는 `embedding:` 줄도 보여 준다(연결됨·꺼짐·주소 없음·연결할 수 없음 등). 제공 확장이 없으면 `embedding: 임베딩 확장(pi-embedding-gemma2)을 찾지 못함`을 표시한다. 이어서 `embedding send:`(이 vault가 켜짐·꺼짐인지, 서버가 로컬인지 원격인지), vault가 꺼졌다면 `embedding off:`(이유), `embedding scope:`(보내는 내용)를 보여 준다. 꺼진 vault에서는 서버 상태를 확인하는 연결도 하지 않는다. 적용되는 규칙은 `rule:` 줄(가려진 규칙은 `rule (가려짐):`), 설정의 문제는 `config warning:` 줄로 보여 준다.
   - `compact on|off`, `compact min <n>`: `compactCapture`와 `compactMinToolCalls`를 바꾼다.
   - `capture`: 압축 전 캡처 턴(12절)을 지금 실행한다. pi의 `/compact`는 12절의 신호를 보내지 않으므로, 직접 압축하기 전에 쓴다.
   - `vault <name>|none|ask`: 현재 프로젝트의 선택을 바꾼다. `ask`는 저장된 선택을 지우고 이 프로젝트만을 위한 vault를 묻는다. 규칙이 정한 프로젝트에서는 바꿀 수 없다.
@@ -401,6 +408,14 @@ lessons/AUTOLEARN.md
 의미 검색을 쓰려면 [pi-embedding-gemma2](https://github.com/zerodice0/pi-embedding-gemma2)를 먼저 설치한다. 서버 설치와 프로토콜은 제공 확장의 문서를 참고하고, 서버 주소와 상태는 `/embedding setup`에서 확인한다. 제공 확장이 없거나 사용할 수 없으면 단어 검색으로 답한다.
 
 교훈 하나는 문서 하나다. 제목은 `title`, 문서 본문은 `${topic}\n${body}`다. 문서 벡터와 검색 질의 벡터의 코사인 유사도로 교훈을 정렬하며, 단어 검색의 점수는 섞지 않는다. 질의 임베딩과 검색 중의 문서 임베딩은 제공 확장이 설정한 `timeoutMs`를 하나의 예산으로 나눠 쓴다.
+
+### 서버로 나가는 내용
+
+- 검색: 검색어(`query`)만 보낸다. `topic`과 `limit`은 이 기기에서 처리한다.
+- 교훈 벡터 계산(검색 중, 백그라운드, 예약 정리): 교훈의 제목, 주제 이름, 본문. 메타 줄(날짜·프로젝트·호스트), 노트의 다른 내용, `AUTOLEARN.md`, 다른 파일은 보내지 않는다.
+- 정리: 위와 같은 교훈 내용에 더해, 서버의 모델을 알아내려고 단어 `lesson` 하나를 보낸다.
+- 서버가 로컬인지는 서버 주소의 호스트로 판단한다. 루프백(`localhost`, `127.*`, `::1`, `0.0.0.0`)이면 로컬이고, 그 밖의 주소(사설망 주소와 우연히 이 기기를 가리키는 이름 포함)는 원격으로 보고 교훈 내용이 이 기기 밖으로 나갈 수 있다고 알린다.
+- vault별 스위치(`embeddingVaults`, 4절)가 꺼진 vault는 위 어느 경로로도 보내지 않는다. 요청마다 설정을 다시 읽어 판단하고, 이름을 바꾼 별칭(같은 디렉터리)도 같이 꺼진다. 스위치가 꺼진 vault로 `search-probe.ts replay`(15절)를 돌리면 그 vault는 표본에서 뺀다.
 
 ### 벡터 캐시
 

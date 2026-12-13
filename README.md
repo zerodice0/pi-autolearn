@@ -4,7 +4,8 @@ pi-autolearn은 에이전트가 작업 중에 알게 된 교훈을 Obsidian vaul
 
 ## 동작
 
-- 프로젝트마다 교훈을 기록할 vault를 정합니다. 규칙(`rules`)에 맞는 프로젝트는 규칙이 정한 vault를 쓰고, 나머지 프로젝트는 기본 vault(`defaultVault`)를 씁니다. 기본 vault가 없을 때만 처음 한 번 묻고, 고른 값을 `defaultVault`에 저장해 다시 묻지 않습니다. 특정 프로젝트만 다른 vault를 쓰거나 기록하지 않으려면 `/autolearn vault`로 정하고, 그 값은 `projects`에 저장됩니다.
+- 프로젝트마다 교훈을 기록할 vault를 정합니다. 규칙(`rules`)에 맞는 프로젝트는 규칙이 정한 vault를 쓰고, 나머지 프로젝트는 저장된 선택(`projects`), 없으면 기본 vault(`defaultVault`)를 씁니다. 기본 vault가 없을 때만 처음 한 번 묻고, 고른 값을 `defaultVault`에 저장해 다시 묻지 않습니다. `defaultVault`를 `none`(`false`)으로 두면 프로젝트마다 묻고, 고른 vault는 그 프로젝트의 `projects`에만 저장합니다. 특정 프로젝트만 다른 vault를 쓰거나 기록하지 않으려면 `/autolearn vault`로 정하고, 그 값은 `projects`에 저장됩니다.
+- 규칙은 위에서부터 보고 처음 맞는 규칙 하나만 씁니다. 더 구체적인 규칙도 뒤에 있으면 앞의 넓은 규칙에 가려지므로, 구체적인 규칙을 앞에 두세요. 규칙의 접두 경로와 `projects`·`projectTopics`의 키는 `~`, 끝의 `/`, 심볼릭 링크를 풀어 같은 위치면 같은 것으로 봅니다. 상대 경로 접두는 어떤 프로젝트에도 맞지 않습니다. 가려진 규칙과 위의 문제는 `/autolearn setup`의 규칙 화면과 `/autolearn status`에서 경고하고, 현재 프로젝트에 적용되는 규칙도 거기서 보여 줍니다.
 - 교훈은 `<vault>/<folder>/topics/<topic>.md`에 주제별로 모입니다. 큰 주제는 `topics/<group>/<name>.md` 하위 주제로 나눠 폴더 하나에 묶을 수 있습니다(주제 이름 `<group>/<name>`). 확장은 기록할 때마다 사람이 읽는 목차인 `<vault>/<folder>/AUTOLEARN.md`를 다시 만듭니다. 목차에는 최근 교훈 15개와 공통·프로젝트 주제 표만 들어가므로, 교훈이 늘어도 목차는 주제 수만큼만 커집니다.
 - 여러 호스트가 Syncthing 등으로 vault를 공유하면 `<folder>/AUTOLEARN.md`를 동기화에서 빼세요(각 호스트의 `.stignore`에 `lessons/AUTOLEARN.md`처럼 교훈 폴더 경로로 추가). 목차는 각 호스트가 세션 시작과 프롬프트 때 노트에서 다시 만들고, 내용이 바뀔 때만 씁니다. 남아 있는 목차 충돌 사본(`AUTOLEARN.sync-conflict-*.md`, `INDEX.sync-conflict-*.md`)은 확장이 지웁니다. 노트의 충돌 사본은 지우지 않고 경고만 합니다. 자세한 내용은 [명세의 10절](docs/LESSONS.md#10-autolearnmd)에 있습니다.
 - 지운 교훈과 `replace`로 덮어쓴 옛 본문은 `<vault>/<folder>/archive/<topic>.md`에 남습니다(메타 줄 끝에 `지움 <날짜>` 또는 `고침 <날짜>`). 보관함은 검색, 주제 목록과 목차에 나오지 않습니다. 보관함의 코드 블록이 닫히지 않은 상태에서 교훈을 덧붙이면 새 항목도 코드로 표시됩니다. 이때는 보관이 필요한 `replace`와 `delete` 요청을 거부하고 원본을 그대로 둡니다.
@@ -21,7 +22,7 @@ pi-autolearn은 에이전트가 작업 중에 알게 된 교훈을 Obsidian vaul
 
 - 설정은 `/autolearn setup` 화면에서 모두 고칠 수 있습니다. 첫 화면에 모든 항목과 현재 값이 나오고, 항목을 고르면 그 항목을 고친 뒤 다시 첫 화면으로 돌아옵니다.
 
-UI가 없는 실행(print 모드, 서브에이전트)에서는 vault를 묻지 않습니다. 따라서 `projects`나 `rules`로 vault가 이미 정해진 프로젝트에서만 교훈 기능이 켜집니다.
+UI가 없는 실행(print 모드, 서브에이전트)에서는 vault를 묻지 않습니다. 따라서 `rules`, `projects`, `defaultVault` 중 하나로 vault가 이미 정해진 프로젝트에서만 교훈 기능이 켜집니다(`defaultVault`가 없거나 `none`이고 규칙과 저장된 선택도 없으면 꺼집니다).
 
 ## 설정
 
@@ -43,7 +44,8 @@ UI가 없는 실행(print 모드, 서브에이전트)에서는 vault를 묻지 �
   ],
   "defaultVault": "notes",
   "projects": { "/home/me/workspace/side-project": "notes", "/tmp": false },
-  "projectTopics": { "/home/me/workspace/my-app-v2": "project-my-app" }
+  "projectTopics": { "/home/me/workspace/my-app-v2": "project-my-app" },
+  "embeddingVaults": { "work-docs": false }
 }
 ```
 
@@ -57,8 +59,8 @@ vault는 Obsidian 설정 파일(macOS: `~/Library/Application Support/obsidian/o
 /autolearn [status|setup|on|off|auto on|auto off|min <n>|compact [on|off|min <n>]|capture|vault [<name>|none|ask]|default [<name>|none]|reindex|tidy [on|off]|schedule [status|set <key>=<value>…|owner <host>|run|log|install|off]|topic [<name>|default]|rename <from> <to>|group <prefix> <group> [<main>]|migrate-prefix]
 ```
 
-- `status`: 프로젝트 루트, vault, 교훈 폴더, 주제 수, 교훈 수와 임베딩 서버 상태(`embedding:` 줄)를 보여 줍니다. 기능이 꺼져 있으면 꺼진 이유를 보여 줍니다.
-- `setup`: autolearn 설정을 한 화면에서 고칩니다. 항목은 `enabled`, `autoContinue`, `autoTidy`, `minToolCalls`, `compactCapture`, `compactMinToolCalls`, `host`, `folder`, `vaults`(추가, 경로 바꾸기, 삭제), `rules`(추가, 접두 경로·vault·폴더·`exclusive` 고치기, 삭제), 이 프로젝트의 vault, `defaultVault`, 이 프로젝트의 주제, 예약 정리(`/autolearn schedule` 마법사 열기)입니다. 임베딩 검색은 `/embedding setup`에서 설정합니다. 값은 설정 파일을 읽을 때와 같은 기준으로 검사하고, 맞지 않으면 이유를 보여 준 뒤 그 항목에 머무릅니다. 비워서 보내거나 `← 뒤로`를 고르면 바꾸지 않고 돌아오며, Esc는 설정 화면을 닫습니다. UI가 있는 세션에서만 쓸 수 있습니다.
+- `status`: 프로젝트 루트, 적용되는 규칙, vault, 교훈 폴더, 주제 수, 교훈 수와 임베딩 서버 상태(`embedding:` 줄), 이 vault의 임베딩 전송 여부와 서버가 로컬인지 원격인지(`embedding send:` 줄), 설정의 문제(`config warning:` 줄)를 보여 줍니다. 기능이 꺼져 있으면 꺼진 이유를 보여 줍니다.
+- `setup`: autolearn 설정을 한 화면에서 고칩니다. 항목은 `enabled`, `autoContinue`, `autoTidy`, `minToolCalls`, `compactCapture`, `compactMinToolCalls`, `host`, `folder`, `vaults`(추가, 경로 바꾸기, 삭제), `rules`(추가, 접두 경로·vault·폴더·`exclusive` 고치기, 삭제), 이 프로젝트의 vault, `defaultVault`, 이 프로젝트의 주제, 임베딩 전송(vault별 켜기·끄기와 보내는 내용·서버 위치 확인), 예약 정리(`/autolearn schedule` 마법사 열기)입니다. 임베딩 서버 주소와 켜기·끄기는 `/embedding setup`에서 설정합니다. 값은 설정 파일을 읽을 때와 같은 기준으로 검사하고, 맞지 않으면 이유를 보여 준 뒤 그 항목에 머무릅니다. 비워서 보내거나 `← 뒤로`를 고르면 바꾸지 않고 돌아오며, Esc는 설정 화면을 닫습니다. UI가 있는 세션에서만 쓸 수 있습니다.
 - `on`, `off`: 확장 전체를 켜거나 끕니다.
 - `auto on`, `auto off`, `min <n>`: 자동 캡처 턴과 그 기준이 되는 도구 호출 수를 바꿉니다.
 - `compact on`, `compact off`, `compact min <n>`: 압축 직전 캡처와 그 기준이 되는 도구 호출 수를 바꿉니다.
@@ -76,6 +78,13 @@ vault는 Obsidian 설정 파일(macOS: `~/Library/Application Support/obsidian/o
 의미 검색을 사용하려면 [pi-embedding-gemma2](https://github.com/zerodice0/pi-embedding-gemma2) 확장을 먼저 설치해야 합니다. 서버 설치 방법은 제공 확장의 README를 참고하고, pi에서는 `/embedding setup`으로 서버 주소를 설정하고 연결을 확인하세요.
 
 `lesson_search`는 서버가 응답하면 뜻이 가까운 교훈을 먼저 보여 줍니다. 교훈 901개로 비교했을 때(2026-12-07), 맞는 교훈이 첫 번째로 나온 비율은 단어 검색에서 55~72%, 의미 검색에서 95~100%였습니다. 두 방식을 섞은 결과는 의미 검색만 했을 때보다 나빠, 서버가 응답하면 두 방식을 섞지 않습니다. 제공 확장이 없거나 서버를 쓸 수 없거나 교훈 벡터가 아직 없으면 단어 검색으로 돌아가며, 결과의 첫 줄에 이유를 적습니다(`검색 방식: 단어 검색 (이유: …)`).
+
+### 서버로 나가는 내용과 vault별 제어
+
+- 검색할 때는 검색어만 보냅니다(`topic`과 `limit`은 이 기기에서 처리). 교훈 벡터를 계산할 때(검색 중, 백그라운드, 예약 정리)는 교훈의 제목, 주제 이름, 본문을 보냅니다. 메타 줄(날짜·프로젝트·호스트)과 다른 파일은 보내지 않습니다. 정리는 서버의 모델을 알아내려고 단어 `lesson` 하나도 보냅니다.
+- 서버 주소가 루프백(`localhost`, `127.*`, `::1`)이면 로컬로, 그 밖의 주소는 원격으로 표시합니다. 원격이면 켜진 vault의 교훈 내용이 이 기기 밖으로 나갈 수 있습니다. 설정 화면의 「임베딩 전송」과 `/autolearn status`가 보내는 내용과 서버 위치를 보여 줍니다.
+- `embeddingVaults`에서 vault를 `false`로 두면(설정 화면에서 vault를 고르면 바뀜) 그 vault의 검색, 자동·예약 정리, 정리 미리보기, 백그라운드 벡터 계산은 서버에 아무것도 보내지 않고 단어 검색만 씁니다. 이미 만든 벡터 캐시도 쓰지 않지만 파일을 지우지는 않습니다. 키가 없는 vault는 전처럼 켜져 있습니다.
+- 같은 디렉터리를 가리키는 vault 이름(별칭) 중 하나라도 꺼져 있으면 모두 꺼지고, 디렉터리 경로를 키로 쓰면 그 아래 vault가 모두 꺼집니다. 설정은 요청마다 다시 읽으므로 바꾸면 다음 요청부터 적용됩니다. 설정 파일을 읽을 수 없으면 보내지 않습니다. vault 이름을 바꾸거나 지워서 어느 vault도 가리키지 않게 된 항목은 경고로 보여 주니, 새 이름으로 다시 끄세요.
 
 ### 벡터 캐시
 

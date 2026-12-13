@@ -167,6 +167,9 @@ function tryBuildLock(dir: string): LockFile | undefined {
 
 const building = new Map<string, Promise<void>>();
 
+/** Why nothing of this lessons folder may be sent to the embedding server right now, or undefined. Asked again before every request. */
+export type Blocked = () => string | undefined;
+
 /** The background build for this vault in this process, if one runs. */
 export const pendingBuild = (dir: string) => building.get(dir);
 
@@ -175,8 +178,8 @@ export const pendingBuild = (dir: string) => building.get(dir);
  * batches and saved after each one. Returns false when this process already builds it or another
  * session on this host holds the build lock. Never throws.
  */
-function startBuild(dir: string, first: EmbeddingInfo, getEmbedding: () => EmbeddingApi | undefined): boolean {
-	if (building.has(dir)) return false;
+function startBuild(dir: string, first: EmbeddingInfo, getEmbedding: () => EmbeddingApi | undefined, blocked?: Blocked): boolean {
+	if (building.has(dir) || blocked?.()) return false;
 	const lock = tryBuildLock(dir);
 	if (!lock) return false;
 	const run = (async () => {
@@ -191,6 +194,8 @@ function startBuild(dir: string, first: EmbeddingInfo, getEmbedding: () => Embed
 				return;
 			}
 			const batch = todo.slice(0, BUILD_BATCH);
+			// The vault may have been switched off since the last batch: nothing more is sent then.
+			if (blocked?.()) return;
 			// The event bus of an unloaded extension no longer answers after /reload.
 			const r = await getEmbedding()?.embedDocuments(batch.map((d) => ({ title: d.title, text: d.text })), { timeoutMs: BUILD_TIMEOUT_MS, batch: BUILD_BATCH });
 			if (!r) return;
@@ -238,9 +243,11 @@ export function cachedTidyVectors(dir: string, notes: Note[], info: EmbeddingInf
 export async function tidyVectors(
 	dir: string,
 	notes: Note[],
-	opts: { embedding: () => EmbeddingApi | undefined; wait: boolean; child?: boolean },
+	opts: { embedding: () => EmbeddingApi | undefined; wait: boolean; child?: boolean; blocked?: Blocked },
 ): Promise<TidyVectors> {
 	try {
+		const off = opts.blocked?.();
+		if (off) return { reason: off };
 		const api = opts.embedding();
 		if (!api) return { reason: EMBEDDING_MISSING };
 		// A subagent child never writes the cache: it uses vectors that are already there, or none.
@@ -256,10 +263,12 @@ export async function tidyVectors(
 		const vectors = readVectorCache(dir, info);
 		const missing = docs.filter((d) => !vectors.has(d.key));
 		if (missing.length && !opts.wait) {
-			startBuild(dir, info, opts.embedding);
+			startBuild(dir, info, opts.embedding, opts.blocked);
 			return { reason: `교훈 ${missing.length}개의 벡터가 아직 없음` };
 		}
 		if (missing.length) {
+			const off2 = opts.blocked?.();
+			if (off2) return { reason: off2 };
 			const r = await api.embedDocuments(missing.map((d) => ({ title: d.title, text: d.text })), { timeoutMs: BUILD_TIMEOUT_MS, batch: BUILD_BATCH });
 			if (!r) return { reason: api.statusLine() };
 			if (r.info.model !== info.model || r.info.dim !== info.dim || r.info.docFormat !== info.docFormat) return { reason: "서버의 모델이 도중에 바뀜" };
@@ -283,6 +292,8 @@ interface SemanticOptions {
 	child?: boolean;
 	/** In pi, pass a lookup so the background build can reconnect for each batch. */
 	embedding?: EmbeddingApi | (() => EmbeddingApi | undefined);
+	/** The vault's embedding use is switched off: nothing is sent, and the word search answers. */
+	blocked?: Blocked;
 }
 
 const lexicalHead = (reason: string) => `검색 방식: 단어 검색 (이유: ${reason})`;
@@ -319,6 +330,8 @@ export async function searchLessonsSemanticDetail(
 		return { text: withHead(r.text), returned: r.returned, legacyText: r.legacyText === null ? null : withHead(r.legacyText) };
 	};
 	try {
+		const off = opts.blocked?.();
+		if (off) return lexical(off);
 		return await semanticAnswer(dir, q, opts, lexical);
 	} catch (e: any) {
 		return lexical(`의미 검색 오류: ${e?.message ?? e}`);
@@ -356,13 +369,15 @@ async function semanticAnswer(
 	if (missing.length) {
 		if (opts.child) return lexical(`교훈 ${missing.length}개의 벡터가 캐시에 없음 (하위 에이전트는 벡터를 만들지 않음)`);
 		const background = (why: string) => {
-			const started = startBuild(dir, query.info, getEmbedding);
+			const started = startBuild(dir, query.info, getEmbedding, opts.blocked);
 			const progress = started || pendingBuild(dir) ? "백그라운드에서 만드는 중" : "다른 세션이 만드는 중";
 			return lexical(`교훈 ${missing.length}개의 벡터가 아직 없음 (${why ? `${why}, ` : ""}${progress})`);
 		};
 		if (missing.length > INLINE_MAX) return background("");
 		// This process already builds the vault: the build embeds the lessons, not this search.
 		if (pendingBuild(dir)) return background("");
+		const off = opts.blocked?.();
+		if (off) return lexical(off);
 		const left = timeoutMs - (Date.now() - t0);
 		if (left < INLINE_MIN_LEFT_MS) return background("이 검색의 시간 예산을 다 씀");
 		const r = await api.embedDocuments(missing.map((d) => ({ title: d.title, text: d.text })), { deadlineMs: left });

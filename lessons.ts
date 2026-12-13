@@ -58,6 +58,11 @@ export interface Config {
 	defaultVault?: string | false;
 	/** Project root → the topic (or group directory) name used for that project's lessons. */
 	projectTopics: Record<string, string>;
+	/**
+	 * Vault name (or directory path) → whether lessons of that vault may be sent to the embedding server.
+	 * Only `false` has an effect: a vault without an entry uses embeddings, as before this key existed.
+	 */
+	embeddingVaults: Record<string, boolean>;
 	/** v1 key, unused; only reported by `/autolearn status`. */
 	legacyLessonsDir?: string;
 }
@@ -82,6 +87,9 @@ export function parseConfig(raw: unknown): Config {
 			const t = str(v)?.toLowerCase();
 			if (t && SEGMENT_RE.test(t) && !NO_TOPIC_NAMES.has(t)) projectTopics[k] = t;
 		}
+	const embeddingVaults: Record<string, boolean> = Object.create(null);
+	if (isObj(r.embeddingVaults))
+		for (const [k, v] of Object.entries(r.embeddingVaults)) if (typeof v === "boolean" && k.trim()) embeddingVaults[k.trim()] = v;
 	const rules: Rule[] = Array.isArray(r.rules)
 		? r.rules.filter(isObj).flatMap((x) =>
 				str(x.prefix) && str(x.vault)
@@ -104,6 +112,7 @@ export function parseConfig(raw: unknown): Config {
 		projects,
 		defaultVault: r.defaultVault === false ? false : str(r.defaultVault),
 		projectTopics,
+		embeddingVaults,
 		legacyLessonsDir: str(r.lessonsDir),
 	};
 }
@@ -175,13 +184,39 @@ export function updateConfig(file: string, mutate: (raw: Raw) => void): Config {
 	});
 }
 
-/** Set (or clear with `undefined`) the stored vault choice for a project root. */
+/** Remove every key of `map` that names `root` (`~`, a trailing slash or a symlink may spell it differently). */
+function deleteProjectKeys(map: Raw, root: string, home = os.homedir()): void {
+	const want = normalizePath(root, home);
+	for (const k of Object.keys(map)) if (k === root || normalizePath(k, home) === want) delete map[k];
+}
+
+/** Set (or clear with `undefined`) the stored vault choice for a project root, replacing every spelling of that root. */
 export function setProjectChoice(file: string, root: string, value: string | false | undefined): Config {
 	return updateConfig(file, (raw) => {
 		const projects = isObj(raw.projects) ? raw.projects : {};
-		if (value === undefined) delete projects[root];
-		else projects[root] = value;
+		deleteProjectKeys(projects, root);
+		if (value !== undefined) projects[root] = value;
 		raw.projects = projects;
+	});
+}
+
+/** Set (or clear with `undefined`) the topic stored for a project root, replacing every spelling of that root. */
+export function setProjectTopic(file: string, root: string, topic: string | undefined): Config {
+	return updateConfig(file, (raw) => {
+		const map = isObj(raw.projectTopics) ? raw.projectTopics : {};
+		deleteProjectKeys(map, root);
+		if (topic !== undefined) map[root] = topic;
+		raw.projectTopics = map;
+	});
+}
+
+/** Allow or forbid sending the lessons of the vault `name` to the embedding server. Allowing is the default, so it removes the entry. */
+export function setEmbeddingVault(file: string, name: string, enabled: boolean): Config {
+	return updateConfig(file, (raw) => {
+		const map = isObj(raw.embeddingVaults) ? raw.embeddingVaults : {};
+		if (enabled) delete map[name];
+		else map[name] = false;
+		raw.embeddingVaults = map;
 	});
 }
 
@@ -195,17 +230,35 @@ export function expandHome(p: string, home = os.homedir()): string {
 	return p === "~" ? home : p.startsWith("~/") ? path.join(home, p.slice(2)) : p;
 }
 
+/**
+ * The real path of `p`; for a path that does not exist (yet), the real path of its deepest existing
+ * ancestor with the remaining names appended, so a symlinked parent resolves the same way either way.
+ */
 function realOrResolved(p: string): string {
-	try {
-		return fs.realpathSync(p);
-	} catch {
-		return path.resolve(p);
+	const abs = path.resolve(p);
+	const rest: string[] = [];
+	for (let cur = abs; ; cur = path.dirname(cur)) {
+		try {
+			return path.join(fs.realpathSync(cur), ...rest);
+		} catch {
+			if (path.dirname(cur) === cur) return abs;
+			rest.unshift(path.basename(cur));
+		}
 	}
 }
 
+/** One spelling for a project or rule path: `~` expanded, trailing slashes dropped, symlinks resolved. */
+export function normalizePath(p: string, home = os.homedir()): string {
+	const e = expandHome(p.trim(), home);
+	return realOrResolved(e.replace(/\/+$/, "") || "/");
+}
+
+/** Is `p` something `normalizePath` can pin down: absolute or `~`-based? A relative path would depend on the current directory. */
+export const isStablePath = (p: string) => p === "~" || p.startsWith("~/") || path.isAbsolute(p);
+
 export function isInside(child: string, parent: string): boolean {
 	const rel = path.relative(parent, child);
-	return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+	return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 // ---------------------------------------------------------------- vault discovery
@@ -252,7 +305,8 @@ export function discoverVaults(
 	}
 	for (const [name, p] of Object.entries(cfg.vaults)) {
 		const abs = expandHome(p, home);
-		if (isDir(abs)) out[name] = fs.realpathSync(abs);
+		// A relative path would point somewhere else in every directory pi starts from.
+		if (path.isAbsolute(abs) && isDir(abs)) out[name] = fs.realpathSync(abs);
 		else delete out[name];
 	}
 	return out;
@@ -304,7 +358,8 @@ const hasFamily = (topics: string[], p: string) => topics.some((t) => t === p ||
  * that legacy name is kept so the project's lessons do not split across two names.
  */
 export function projectTopic(root: string, projectTopics: Record<string, string> = {}, existing: string[] = []): string {
-	if (projectTopics[root]) return projectTopics[root];
+	const stored = projectEntry(projectTopics, root);
+	if (stored) return stored.value;
 	const slug = projectSlug(root);
 	const modern = prefixed(PROJECT_PREFIX, slug);
 	const legacy = prefixed(LEGACY_PROJECT_PREFIX, slug);
@@ -313,11 +368,80 @@ export function projectTopic(root: string, projectTopics: Record<string, string>
 
 // ---------------------------------------------------------------- rules & resolution
 
-export function matchRule(root: string, rules: Rule[], home = os.homedir()): Rule | undefined {
-	return rules.find((r) => {
-		const prefix = realOrResolved(expandHome(r.prefix, home).replace(/\/+$/, "") || "/");
-		return isInside(root, prefix);
+/** The normalized prefix of a rule, or undefined for a relative prefix, which cannot name one place. */
+function rulePrefix(r: Rule, home: string): string | undefined {
+	return isStablePath(r.prefix.trim()) ? normalizePath(r.prefix, home) : undefined;
+}
+
+/** Every rule whose prefix contains `root`, in file order: the first one is the rule that applies. */
+export function matchingRules(root: string, rules: Rule[], home = os.homedir()): { index: number; rule: Rule }[] {
+	const where = normalizePath(root, home);
+	return rules.flatMap((rule, index) => {
+		const prefix = rulePrefix(rule, home);
+		return prefix !== undefined && isInside(where, prefix) ? [{ index, rule }] : [];
 	});
+}
+
+/** The rule that applies to `root`: the first one, in file order, whose prefix contains it. */
+export function matchRule(root: string, rules: Rule[], home = os.homedir()): Rule | undefined {
+	return matchingRules(root, rules, home)[0]?.rule;
+}
+
+/**
+ * The entry of a map keyed by project root that names `root`: the key spelled exactly like it, else
+ * the first key that normalizes to the same place (`~/app`, `/home/me/app/`, a symlink to it).
+ */
+export function projectEntry<T>(map: Record<string, T>, root: string, home = os.homedir()): { key: string; value: T } | undefined {
+	if (has(map, root)) return { key: root, value: map[root] };
+	const want = normalizePath(root, home);
+	for (const key of Object.keys(map)) if (isStablePath(key) && normalizePath(key, home) === want) return { key, value: map[key] };
+	return undefined;
+}
+
+export interface RuleIssue {
+	/** Position among the rules, from 0. */
+	index: number;
+	kind: "relative" | "folder" | "vault" | "shadowed" | "overlap";
+	message: string;
+}
+
+const ruleName = (r: Rule, i: number) => `규칙 #${i + 1} (${r.prefix})`;
+
+/**
+ * Problems in the rules that the first-match order hides: a relative prefix never matches; a rule whose
+ * prefix lies inside an earlier rule's is never reached (`shadowed`); a rule that contains an earlier,
+ * narrower one applies to everything but that subtree (`overlap`, which is fine but worth knowing).
+ */
+export function ruleIssues(rules: Rule[], vaults: Record<string, string>, home = os.homedir()): RuleIssue[] {
+	const out: RuleIssue[] = [];
+	const prefixes = rules.map((r) => rulePrefix(r, home));
+	rules.forEach((r, i) => {
+		const at = prefixes[i];
+		if (at === undefined) {
+			out.push({ index: i, kind: "relative", message: `${ruleName(r, i)}: 접두 경로가 절대 경로(또는 ~)가 아니어서 어떤 프로젝트에도 맞지 않음` });
+			return;
+		}
+		if (r.folder !== undefined && !FOLDER_RE.test(r.folder)) out.push({ index: i, kind: "folder", message: `${ruleName(r, i)}: 폴더 이름 "${r.folder}"이 올바르지 않음` });
+		if (!has(vaults, r.vault)) out.push({ index: i, kind: "vault", message: `${ruleName(r, i)}: vault "${r.vault}"의 경로를 찾을 수 없어 맞는 프로젝트는 기록하지 않음` });
+		for (let j = 0; j < i; j++) {
+			const before = prefixes[j];
+			if (before === undefined) continue;
+			if (isInside(at, before)) {
+				out.push({
+					index: i,
+					kind: "shadowed",
+					message: `${ruleName(r, i)}: 앞의 ${ruleName(rules[j], j)}가 ${before === at ? "같은 경로" : "이 경로를 포함"}해 먼저 맞으므로 이 규칙은 적용되지 않음`,
+				});
+				return;
+			}
+		}
+		for (let j = 0; j < i; j++) {
+			const before = prefixes[j];
+			if (before !== undefined && isInside(before, at))
+				out.push({ index: i, kind: "overlap", message: `${ruleName(r, i)}: 하위 경로 ${rules[j].prefix}는 앞의 ${ruleName(rules[j], j)}가 먼저 적용됨` });
+		}
+	});
+	return out;
 }
 
 const has = (o: object, k: string) => Object.hasOwn(o, k);
@@ -334,6 +458,61 @@ export function vaultChoices(cfg: Config, vaults: Record<string, string>): strin
 	return Object.keys(vaults)
 		.filter((n) => !isExclusive(n, cfg.rules, vaults))
 		.sort();
+}
+
+// ---------------------------------------------------------------- embedding policy and config warnings
+
+/** A key of `embeddingVaults` that names a directory instead of a vault. */
+const isPathKey = (k: string) => k === "~" || k.startsWith("~/") || path.isAbsolute(k);
+
+/**
+ * Why lessons of the vault `vault` must not be sent to the embedding server, or undefined when they may.
+ * The vault is off when its own name is `false` in `embeddingVaults`, when another name of the same
+ * physical directory is, or when a directory key covers it; so renaming or re-aliasing a vault does not
+ * turn it back on silently.
+ */
+export function embeddingOffReason(cfg: Config, vaults: Record<string, string>, vault: string, home = os.homedir()): string | undefined {
+	if (cfg.embeddingVaults[vault] === false) return `vault "${vault}"의 임베딩 전송이 꺼져 있음 (embeddingVaults)`;
+	const where = has(vaults, vault) ? vaults[vault] : undefined;
+	if (!where) return undefined;
+	for (const [k, on] of Object.entries(cfg.embeddingVaults)) {
+		if (on !== false) continue;
+		if (isPathKey(k)) {
+			if (isInside(where, normalizePath(k, home))) return `vault "${vault}"의 임베딩 전송이 꺼져 있음 (embeddingVaults의 경로 ${k})`;
+		} else if (has(vaults, k) && vaults[k] === where) return `vault "${vault}"의 임베딩 전송이 꺼져 있음 (같은 폴더를 가리키는 "${k}"가 꺼짐)`;
+	}
+	return undefined;
+}
+
+/** `embeddingOffReason` for a lessons folder (or any path) by where it lies: inside which known vaults, or under a disabled directory key. */
+export function embeddingOffReasonForDir(cfg: Config, vaults: Record<string, string>, dir: string, home = os.homedir()): string | undefined {
+	const real = normalizePath(dir, home);
+	for (const [name, where] of Object.entries(vaults)) {
+		const reason = isInside(real, where) ? embeddingOffReason(cfg, vaults, name, home) : undefined;
+		if (reason) return reason;
+	}
+	for (const [k, on] of Object.entries(cfg.embeddingVaults))
+		if (on === false && isPathKey(k) && isInside(real, normalizePath(k, home))) return `임베딩 전송이 꺼져 있음 (embeddingVaults의 경로 ${k})`;
+	return undefined;
+}
+
+/** Things in the config that probably are not what the user meant, one line each. Empty when there is nothing to say. */
+export function configWarnings(cfg: Config, vaults: Record<string, string>, home = os.homedir()): string[] {
+	const out = ruleIssues(cfg.rules, vaults, home).map((i) => i.message);
+	for (const [label, map] of [["projects", cfg.projects], ["projectTopics", cfg.projectTopics]] as const) {
+		const groups = new Map<string, string[]>();
+		for (const k of Object.keys(map)) {
+			const at = isStablePath(k) ? normalizePath(k, home) : k;
+			groups.set(at, [...(groups.get(at) ?? []), k]);
+		}
+		for (const keys of groups.values())
+			if (keys.length > 1) out.push(`${label}: 같은 프로젝트를 가리키는 키가 여러 개라 하나만 쓰임: ${keys.join(", ")}`);
+		for (const k of Object.keys(map)) if (!isStablePath(k)) out.push(`${label}: 키 "${k}"가 절대 경로(또는 ~)가 아니어서 어떤 프로젝트에도 맞지 않음`);
+	}
+	for (const [k, on] of Object.entries(cfg.embeddingVaults))
+		if (on === false && !isPathKey(k) && !has(vaults, k)) out.push(`embeddingVaults: "${k}"는 알 수 없는 vault라 어디에도 적용되지 않음 (이름을 바꿨다면 새 이름으로 다시 끄세요)`);
+	if (cfg.defaultVault && !has(vaults, cfg.defaultVault)) out.push(`defaultVault "${cfg.defaultVault}"의 경로를 찾을 수 없음`);
+	return out;
 }
 
 export interface Target {
@@ -375,7 +554,7 @@ export function resolveProject(
 	if (!cfg.enabled) return { kind: "off", ruled: false, reason: "autolearn이 꺼져 있음 (/autolearn on)" };
 	const rule = matchRule(root, cfg.rules, home);
 	if (rule) return target(rule.vault, rule.folder ?? cfg.folder, true);
-	const stored = has(cfg.projects, root) ? cfg.projects[root] : undefined;
+	const stored = projectEntry(cfg.projects, root, home)?.value;
 	if (stored === false) return { kind: "off", ruled: false, reason: "이 프로젝트에서는 기록하지 않도록 설정됨" };
 	const choice = stored ?? defaultVaultOf(cfg);
 	if (choice === undefined) return { kind: "ask" };

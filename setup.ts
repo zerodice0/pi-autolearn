@@ -12,14 +12,21 @@ import {
 	NO_TOPIC_NAMES,
 	SEGMENT_RE,
 	defaultVaultOf,
+	embeddingOffReason,
 	expandHome,
 	hostName,
 	loadConfig,
 	matchRule,
+	matchingRules,
+	normalizePath,
+	projectEntry,
+	ruleIssues,
+	setEmbeddingVault,
 	setProjectChoice,
 	updateConfig,
 	vaultChoices,
 } from "./lessons.ts";
+import { EMBEDDING_SENT_LINES, serverLocality } from "./embedding-policy.ts";
 import { HOST_RE } from "./schedule.ts";
 
 export interface SetupUI {
@@ -43,6 +50,8 @@ export interface SetupEnv {
 	changed(): void;
 	/** Open the scheduled tidy wizard. */
 	schedule(): Promise<void>;
+	/** The embedding provider as it is now: whether it answered, its mode and server address. Without it the screen reports no provider. */
+	embedding?(): { found: boolean; mode?: "on" | "off"; url?: string };
 }
 
 /** `back` returns to the menu; `cancel` (dialog dismissed) leaves the setup. */
@@ -282,8 +291,9 @@ export async function autolearnSetup(ui: SetupUI, env: SetupEnv): Promise<void> 
 	};
 	const prefixError = (p: string, rules: Rule[], except?: number): string | undefined => {
 		if (!p.startsWith("/") && p !== "~" && !p.startsWith("~/")) return "접두 경로는 /로 시작하는 절대 경로이거나 ~로 시작해야 합니다";
-		const norm = (s: string) => s.replace(/\/+$/, "") || "/";
-		if (rules.some((r, i) => i !== except && norm(r.prefix) === norm(p))) return `접두 경로 ${p} 규칙이 이미 있습니다`;
+		// `~/work`, `/home/me/work/` and a symlink to it are the same prefix.
+		const same = rules.findIndex((r, i) => i !== except && (r.prefix.startsWith("/") || r.prefix.startsWith("~")) && normalizePath(r.prefix) === normalizePath(p));
+		if (same >= 0) return `접두 경로 ${p} 규칙이 이미 있습니다 (규칙 #${same + 1} ${rules[same].prefix}과 같은 곳)`;
 		return undefined;
 	};
 	const askPrefix = async (cur: string, rules: Rule[], except?: number): Promise<string | undefined | typeof GO_BACK> => {
@@ -328,13 +338,25 @@ export async function autolearnSetup(ui: SetupUI, env: SetupEnv): Promise<void> 
 		if (pick === BACK) return GO_BACK;
 		return pick.startsWith("exclusive:");
 	};
+	/** The rule that applies to this project now, and what the order of the rules hides. */
+	const rulesNote = (cfg: Config): string => {
+		const vaults = env.vaults(cfg);
+		const matches = matchingRules(env.root, cfg.rules);
+		const lines = [
+			matches.length
+				? `현재 프로젝트에는 규칙 #${matches[0].index + 1}(${matches[0].rule.prefix})이 적용됩니다${matches.length > 1 ? ` (${matches.slice(1).map((m) => `#${m.index + 1}`).join(", ")}도 맞지만 가려짐)` : ""}`
+				: "현재 프로젝트에 적용되는 규칙은 없습니다",
+			...ruleIssues(cfg.rules, vaults).map((i) => `${i.kind === "overlap" ? "참고" : "경고"}: ${i.message}`),
+		];
+		return `\n${lines.join("\n")}`;
+	};
 	const rulesItem = async (): Promise<Result> => {
 		let local = "";
 		for (;;) {
 			const cfg = loadConfig(env.file);
 			const rules = cfg.rules;
 			const add = "+ 규칙 추가";
-			const pick = await ui.select(`rules${local} (위에서부터 처음 맞는 규칙을 씁니다)`, [...rules.map(ruleLine), add, BACK]);
+			const pick = await ui.select(`rules${local} (위에서부터 처음 맞는 규칙을 씁니다)${rulesNote(cfg)}`, [...rules.map(ruleLine), add, BACK]);
 			local = "";
 			if (pick === undefined) return "cancel";
 			if (pick === BACK) return "back";
@@ -401,7 +423,7 @@ export async function autolearnSetup(ui: SetupUI, env: SetupEnv): Promise<void> 
 			return "back";
 		}
 		const choices = vaultChoices(cfg, env.vaults(cfg));
-		const stored = Object.hasOwn(cfg.projects, env.root) ? cfg.projects[env.root] : undefined;
+		const stored = projectEntry(cfg.projects, env.root)?.value;
 		const none = "기록하지 않음";
 		const clear = "저장된 선택 지우기 (기본 vault를 따름)";
 		const labels = choices.map((n) => mark(n, n === stored));
@@ -428,6 +450,55 @@ export async function autolearnSetup(ui: SetupUI, env: SetupEnv): Promise<void> 
 		return "back";
 	};
 
+	// ---- embedding use per vault
+	const embeddingServer = () => env.embedding?.() ?? { found: false };
+	const embeddingItem = async (): Promise<Result> => {
+		let local = "";
+		for (;;) {
+			const cfg = loadConfig(env.file);
+			const vaults = env.vaults(cfg);
+			const names = Object.keys(vaults).sort();
+			const server = embeddingServer();
+			const loc = serverLocality(server.url);
+			const labels = names.map((n) => {
+				const why = embeddingOffReason(cfg, vaults, n);
+				return why ? `${n}: 꺼짐 (보내지 않음)` : `${n}: 켜짐`;
+			});
+			const head = [
+				`임베딩 전송${local}`,
+				"보내는 내용:",
+				...EMBEDDING_SENT_LINES.map((l) => `  - ${l}`),
+				server.found
+					? `서버: ${loc.label}${server.mode === "off" ? " · 임베딩 검색 꺼짐(/embedding setup)" : ""}${loc.kind === "remote" ? " — 켜진 vault의 교훈 내용이 이 기기 밖으로 나갑니다" : ""}`
+					: "임베딩 확장(pi-embedding-gemma2)이 없어 지금은 아무것도 보내지 않습니다",
+				"vault를 고르면 켜거나 끕니다. 꺼진 vault는 검색, 정리, 예약 정리, 백그라운드 벡터 계산에서 서버로 보내지 않고 단어 검색을 씁니다. 같은 폴더의 다른 이름도 함께 꺼집니다.",
+			].join("\n");
+			local = "";
+			if (!names.length) {
+				ui.notify?.("autolearn: 고를 수 있는 vault가 없습니다", "warning");
+				return "back";
+			}
+			const pick = await ui.select(head, [...labels, BACK]);
+			if (pick === undefined) return "cancel";
+			if (pick === BACK) return "back";
+			const name = names[labels.indexOf(pick)];
+			const why = embeddingOffReason(cfg, vaults, name);
+			if (!why) {
+				local = attempt(() => void save2(() => setEmbeddingVault(env.file, name, false)), `${name}: 임베딩 전송을 껐습니다`);
+			} else if (cfg.embeddingVaults[name] === false) {
+				local = attempt(() => void save2(() => setEmbeddingVault(env.file, name, true)), `${name}: 임베딩 전송을 켰습니다`);
+				// Another name or a directory key may still keep it off.
+				const after = embeddingOffReason(loadConfig(env.file), vaults, name);
+				if (after) local += ` (아직 꺼져 있음: ${after})`;
+			} else local = ` — ${why}. autolearn.json의 embeddingVaults에서 그 항목을 고치세요`;
+		}
+	};
+	/** Run a config change that saved itself, then tell the session. */
+	const save2 = (change: () => unknown) => {
+		change();
+		env.changed();
+	};
+
 	// ---- menu
 	for (;;) {
 		let cfg: Config;
@@ -438,7 +509,7 @@ export async function autolearnSetup(ui: SetupUI, env: SetupEnv): Promise<void> 
 			return;
 		}
 		const rule = matchRule(env.root, cfg.rules);
-		const stored = Object.hasOwn(cfg.projects, env.root) ? cfg.projects[env.root] : undefined;
+		const stored = projectEntry(cfg.projects, env.root)?.value;
 		const projectVault = rule
 			? `규칙: ${rule.vault}`
 			: stored === false
@@ -446,6 +517,10 @@ export async function autolearnSetup(ui: SetupUI, env: SetupEnv): Promise<void> 
 				: typeof stored === "string"
 					? stored
 					: `기본 vault 따름 (${defaultVaultOf(cfg) ?? "없음"})`;
+		const ruleProblems = ruleIssues(cfg.rules, env.vaults(cfg)).filter((i) => i.kind !== "overlap").length;
+		const embVaults = env.vaults(cfg);
+		const embOff = Object.keys(embVaults).filter((n) => embeddingOffReason(cfg, embVaults, n)).length;
+		const embServer = embeddingServer();
 		const items: [string, () => Promise<Result>][] = [
 			[`enabled: ${onOff(cfg.enabled)}`, () => boolItem("enabled", "enabled (교훈 기능)", cfg.enabled)],
 			[`autoContinue: ${onOff(cfg.autoContinue)}`, () => boolItem("autoContinue", "autoContinue (긴 실행이 끝나면 캡처 턴)", cfg.autoContinue)],
@@ -475,16 +550,19 @@ export async function autolearnSetup(ui: SetupUI, env: SetupEnv): Promise<void> 
 					),
 			],
 			[`vaults: ${Object.keys(cfg.vaults).length}개`, vaultsItem],
-			[`rules: ${cfg.rules.length}개`, rulesItem],
+			[
+				`rules: ${cfg.rules.length}개${ruleProblems ? ` · 경고 ${ruleProblems}` : ""}`,
+				rulesItem,
+			],
 			[`이 프로젝트의 vault: ${projectVault}`, () => projectVaultItem(cfg)],
 			[`defaultVault: ${cfg.defaultVault === false ? "매번 묻기" : (cfg.defaultVault ?? defaultVaultOf(cfg) ?? "없음")}`, () => defaultVaultItem(cfg)],
 			[
-				`이 프로젝트의 주제: ${env.projectTopic()}${cfg.projectTopics[env.root] ? "" : " (기본)"}`,
+				`이 프로젝트의 주제: ${env.projectTopic()}${projectEntry(cfg.projectTopics, env.root) ? "" : " (기본)"}`,
 				() =>
 					textItem(
 						"projectTopics",
 						"이 프로젝트의 주제",
-						cfg.projectTopics[env.root],
+						projectEntry(cfg.projectTopics, env.root)?.value,
 						env.defaultTopic(),
 						(s) => {
 							const name = s.toLowerCase();
@@ -493,13 +571,19 @@ export async function autolearnSetup(ui: SetupUI, env: SetupEnv): Promise<void> 
 							if (NO_TOPIC_NAMES.has(name)) return { error: `null, none, undefined는 예약된 주제 이름입니다: ${s}` };
 							return SEGMENT_RE.test(name) ? { value: name } : { error: `주제 이름은 [a-z0-9][a-z0-9-]{0,47} 형식이어야 합니다: ${s}` };
 						},
+						// The store hook only runs inside `save`, which locks and rewrites the file itself.
 						(raw, v) => {
 							const map = isObj(raw.projectTopics) ? raw.projectTopics : {};
-							if (v === undefined) delete map[env.root];
-							else map[env.root] = v;
+							const want = normalizePath(env.root);
+							for (const k of Object.keys(map)) if (k === env.root || normalizePath(k) === want) delete map[k];
+							if (v !== undefined) map[env.root] = v;
 							raw.projectTopics = map;
 						},
 					),
+			],
+			[
+				`임베딩 전송: ${embServer.found ? `서버 ${serverLocality(embServer.url).label}` : "임베딩 확장 없음"} · 꺼진 vault ${embOff}개`,
+				embeddingItem,
 			],
 			["예약 정리: 열기", async () => (await env.schedule(), "back")],
 		];
