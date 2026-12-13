@@ -100,6 +100,7 @@ test("menu: lists every setting with its current value; close and cancel leave",
 		"이 프로젝트의 vault: 규칙: work-docs",
 		"defaultVault: work-docs",
 		"이 프로젝트의 주제: proj-x",
+		"임베딩 전송: 임베딩 확장 없음 · 꺼진 vault 0개",
 		"예약 정리: 열기",
 		"닫기",
 	] as any);
@@ -339,7 +340,8 @@ test("schedule opens its screen; embedding setup is only help text; cancel leave
 	expect(h.calls).toMatchObject({ schedule: 1, changed: 0 });
 	expect(h.asked.filter((a) => a.title.startsWith("autolearn 설정"))).toHaveLength(2);
 	expect(menu(h).title.split("\n").at(-1)).toBe("임베딩 검색은 /embedding setup에서 설정하세요.");
-	expect(menu(h).options!.some((label) => label.includes("임베딩"))).toBe(false);
+	// The server itself is set up in /embedding setup; the menu only has the per-vault send switch.
+	expect(menu(h).options!.filter((label) => label.includes("임베딩"))).toEqual(["임베딩 전송: 임베딩 확장 없음 · 꺼진 vault 0개"]);
 	const c = harness([pick("enabled"), undefined]); // dialog dismissed inside an item
 	await c.run();
 	expect(c.left()).toBe(0);

@@ -448,7 +448,9 @@ async function replay(a: Args): Promise<void> {
 			else if (!res.ruled && !Object.hasOwn(cfg.projects, root) && !fs.existsSync(e.cwd)) r = "project not on this host and no rule or choice (only the default vault would apply)";
 			else {
 				const dir = lessons.checkDirs(res.vaultPath, res.dir)?.dir;
-				r = dir && lessons.readNotes(dir).length ? { dir } : "vault folder has no lessons";
+				// Replay sends the vault's lessons to the embedding server; a vault switched off there is left out.
+				const off = dir && embedding ? lessons.embeddingOffReasonForDir(cfg, vaults, dir) : undefined;
+				r = off ? "embedding is switched off for the vault" : dir && lessons.readNotes(dir).length ? { dir } : "vault folder has no lessons";
 			}
 		}
 		resolved.set(e.cwd, r);

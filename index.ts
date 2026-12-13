@@ -47,7 +47,12 @@ import {
 	readTidyFile,
 	updateTidyFile,
 	matchRule,
+	matchingRules,
 	parseConfig,
+	projectEntry,
+	configWarnings,
+	embeddingOffReasonForDir,
+	setProjectTopic,
 	listTopics,
 	pendingFindings,
 	NO_TOPIC_NAMES,
@@ -114,7 +119,8 @@ import {
 } from "./schedule.ts";
 import { scheduleWizard } from "./wizard.ts";
 import { connectEmbedding, EMBEDDING_MISSING } from "./embedding-link.ts";
-import { cachedTidyVectors, searchLessonsSemanticDetail, tidyVectors } from "./semantic.ts";
+import { type Blocked, cachedTidyVectors, searchLessonsSemanticDetail, tidyVectors } from "./semantic.ts";
+import { type EmbeddingView, embeddingStatusLines } from "./embedding-policy.ts";
 import { autolearnSetup } from "./setup.ts";
 
 const TOOLS = ["lesson_search", "lesson_record"];
@@ -534,7 +540,7 @@ export default function autolearn(pi: ExtensionAPI) {
 		const depth = DEPTHS[sc?.depth ?? DEFAULT_DEPTH];
 		const notes = readNotes(f.dir);
 		const tidy = readTidyState(f.dir);
-		const tv = await tidyVectors(f.dir, notes, { embedding: () => connectEmbedding(pi), wait: true });
+		const tv = await tidyVectors(f.dir, notes, { embedding: () => connectEmbedding(pi), wait: true, blocked: blockedFor(f.dir) });
 		log("vectors" in tv ? "비슷한 쌍: 단어와 의미(임베딩)로 찾음" : `비슷한 쌍: 단어로만 찾음 (${tv.reason})`);
 		const all = auditLessons(notes, now, {
 			maxPairs: depth.maxPairs,
@@ -773,12 +779,34 @@ export default function autolearn(pi: ExtensionAPI) {
 	};
 
 	/**
+	 * Whether lessons of the folder `dir` may be sent to the embedding server, asked again before every
+	 * request so a change in the settings (or in another session) stops the next one. Reads the config
+	 * file each time; an unreadable one blocks, since the vault's setting cannot be known.
+	 */
+	const blockedFor = (dir: string): Blocked => () => {
+		try {
+			const c = loadConfig(configPath());
+			return embeddingOffReasonForDir(c, discoverVaults(c), dir);
+		} catch (e) {
+			return `설정 파일을 읽을 수 없어 임베딩 전송을 막음: ${e instanceof Error ? e.message : String(e)}`;
+		}
+	};
+	/** What the settings screen and `/autolearn status` say about the embedding use of `vault` (the current project's vault by default). */
+	const embeddingView = (dir?: string, vault?: string): EmbeddingView => {
+		const api = connectEmbedding(pi);
+		const st = api?.settings();
+		return { found: !!api, mode: st?.mode, url: st?.url, vault, vaultOff: dir ? blockedFor(dir)() : undefined };
+	};
+
+	/**
 	 * Ask for a vault. At startup (`project: false`) the pick becomes `defaultVault`, used by every
 	 * project without a rule or stored choice, so the question comes once per host. `/autolearn vault ask`
 	 * (`project: true`) stores the pick for this project only.
 	 */
-	const ask = async (ctx: ExtensionContext, project = false) => {
+	const ask = async (ctx: ExtensionContext, asProject = false) => {
 		if (asking) return;
+		// With `defaultVault: false` ("none") every project is asked on its own, so the answer stays with the project.
+		const project = asProject || cfg.defaultVault === false;
 		asking = true;
 		const gen = generation;
 		try {
@@ -898,7 +926,7 @@ export default function autolearn(pi: ExtensionAPI) {
 		async execute(id, p) {
 			const t = target();
 			const r = t.read
-				? await searchLessonsSemanticDetail(t.read, p, { child, embedding: () => connectEmbedding(pi) })
+				? await searchLessonsSemanticDetail(t.read, p, { child, embedding: () => connectEmbedding(pi), blocked: blockedFor(t.read) })
 				: (() => {
 						const none = "아직 기록된 교훈이 없습니다.";
 						return { text: none, returned: 0, legacyText: requestedSearchLimit(p.limit) === null ? none : null };
@@ -1107,7 +1135,7 @@ export default function autolearn(pi: ExtensionAPI) {
 		try {
 			const state = readTidyState(read);
 			const notes = readNotes(read);
-			const tv = await tidyVectors(read, notes, { embedding: () => connectEmbedding(pi), wait: false, child });
+			const tv = await tidyVectors(read, notes, { embedding: () => connectEmbedding(pi), wait: false, child, blocked: blockedFor(read) });
 			const reviewed = new Set(state?.reviewed);
 			const all = auditLessons(notes, new Date(), { vectors: "vectors" in tv ? tv.vectors : undefined, reviewed });
 			// A tidy run on request also shows big notes and small topics it showed before, but not reviewed pairs.
@@ -1170,10 +1198,19 @@ export default function autolearn(pi: ExtensionAPI) {
 			lines.push(
 				`vault: ${s.vault} (${s.vaultPath})${s.ruled ? " [rule]" : ""}`,
 				`lessons folder: ${s.dir}`,
-				`project topic: ${currentTopic()}${cfg.projectTopics[root] ? " [projectTopics]" : ""}`,
+				`project topic: ${currentTopic()}${projectEntry(cfg.projectTopics, root) ? " [projectTopics]" : ""}`,
 				`topics: ${topics.length} · lessons: ${topics.reduce((n, t) => n + t.count, 0)}`,
 			);
 		} else lines.push(`off: ${offReason()}`);
+		const matches = matchingRules(root, cfg.rules);
+		if (matches.length) {
+			const [first, ...hidden] = matches;
+			lines.push(
+				`rule: #${first.index + 1} ${first.rule.prefix} → ${first.rule.vault}${first.rule.folder ? `/${first.rule.folder}` : ""}${first.rule.exclusive ? " · exclusive" : ""} (처음 맞는 규칙)`,
+			);
+			if (hidden.length) lines.push(`rule (가려짐): ${hidden.map((h) => `#${h.index + 1} ${h.rule.prefix}`).join(", ")}도 맞지만 앞의 규칙이 먼저 적용됨`);
+		}
+		for (const w of configWarnings(cfg, discoverVaults(cfg))) lines.push(`config warning: ${w}`);
 		lines.push(`default vault: ${defaultVaultOf(cfg) ?? "(없음, 새 프로젝트마다 물음)"}`);
 		lines.push(`enabled: ${cfg.enabled} · autoContinue: ${cfg.autoContinue} · minToolCalls: ${cfg.minToolCalls} · autoTidy: ${cfg.autoTidy}`);
 		lines.push(
@@ -1181,6 +1218,7 @@ export default function autolearn(pi: ExtensionAPI) {
 		);
 		lines.push(`embedding: ${connectEmbedding(pi)?.statusLine() ?? EMBEDDING_MISSING}`);
 		const read = s && checkDirs(s.vaultPath, s.dir)?.dir;
+		if (s) lines.push(...embeddingStatusLines(embeddingView(read || s.dir, s.vault)));
 		const tidy = read ? readTidyState(read) : undefined;
 		if (read) lines.push(`last tidy: ${tidy ? `${tidy.last} (${tidy.host})` : "never"}`);
 		const sc = read ? readSchedule(read) : undefined;
@@ -1205,7 +1243,7 @@ export default function autolearn(pi: ExtensionAPI) {
 		const state = readTidyState(dir);
 		const reviewed = new Set(state?.reviewed);
 		// Counts from cached vectors only: the wizard must not wait for the server.
-		const vectors = cachedTidyVectors(dir, notes, connectEmbedding(pi)?.status().info);
+		const vectors = blockedFor(dir)() ? undefined : cachedTidyVectors(dir, notes, connectEmbedding(pi)?.status().info);
 		const meaningPairs = vectors ? closestPairs(vectors) : undefined;
 		return Object.fromEntries(
 			DEPTH_NAMES.map((d) => [d, pendingFindings(auditLessons(notes, new Date(), { maxPairs: DEPTHS[d].maxPairs, score: DEPTHS[d].score, meaningPairs, reviewed }), state).length]),
@@ -1432,6 +1470,11 @@ export default function autolearn(pi: ExtensionAPI) {
 						projectTopic: currentTopic,
 						defaultTopic,
 						changed: () => void refresh(),
+						embedding: () => {
+							const api = connectEmbedding(pi);
+							const st = api?.settings();
+							return { found: !!api, mode: st?.mode, url: st?.url };
+						},
 						schedule: async () => {
 							refresh();
 							await scheduleCommand("", ctx);
@@ -1501,12 +1544,7 @@ export default function autolearn(pi: ExtensionAPI) {
 						ctx.ui.notify(`null, none, undefined는 예약된 주제 이름입니다: ${arg}`, "warning");
 						return;
 					}
-					updateConfig(configPath(), (raw) => {
-						const map = raw.projectTopics && typeof raw.projectTopics === "object" && !Array.isArray(raw.projectTopics) ? (raw.projectTopics as Record<string, unknown>) : {};
-						if (name === "default") delete map[root];
-						else map[root] = name;
-						raw.projectTopics = map;
-					});
+					setProjectTopic(configPath(), root, name === "default" ? undefined : name);
 					refresh();
 				} else if (verb === "rename" || verb === "group" || verb === "migrate-prefix") {
 					const s = on();
@@ -1603,7 +1641,7 @@ export default function autolearn(pi: ExtensionAPI) {
 					ctx.ui.notify(USAGE, "warning");
 					return;
 				}
-				if (probe) await connectEmbedding(pi)?.probe();
+				if (probe && !embeddingView(on()?.dir).vaultOff) await connectEmbedding(pi)?.probe();
 				ctx.ui.notify(status(), "info");
 			} catch (e) {
 				ctx.ui.notify(`autolearn: ${e instanceof Error ? e.message : String(e)}`, "error");
