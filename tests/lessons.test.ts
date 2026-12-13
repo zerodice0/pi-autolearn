@@ -7,7 +7,7 @@ import {
 	DEFAULT_RULES, NOTE_WARN_BYTES, defaultVaultOf, TopicCache, auditLessons, buildPromptBlock, claimTidy, discoverVaults, findingKey,
 	parseConfig, parseNote, pendingFindings, prepareDirs, readTidyState, renderIndex, tidyDue, titleSimilarity,
 	MEANING_PAIR_COS, closestPairs, findingLine, stillReviewed, checkDirs, defaultSearchLimit, requestedSearchLimit, searchLessonsDetail, isExclusive, isProjectTopic, listTopics, ownTopics, planGroup, planPrefixMigration, planRename, renameTopics, projectRoot, projectTopic, readNotes, recordLesson, resolveProject, searchLessons, searchLimit, searchTopic, serializeNote,
-	replacedMeta, similarLessons, lessonTokens, setProjectChoice, updateConfig, vaultChoices, rebuildIndex, updateIndex, findConflictCopies, conflictLines, conflictWarning, notesSignature,
+	replacedMeta, readTidyFile, updateTidyFile, similarLessons, lessonTokens, setProjectChoice, updateConfig, vaultChoices, rebuildIndex, updateIndex, findConflictCopies, conflictLines, conflictWarning, notesSignature,
 } from "../lessons.ts";
 import type { Note, RecordInput } from "../lessons.ts";
 
@@ -1370,4 +1370,295 @@ test("search: topic and limit normalisation", () => {
 	expect(searchLimit("3")).toBe(3);
 	expect(searchLimit(100)).toBe(20);
 	expect(searchLimit(0)).toBe(1);
+});
+
+// ---------------------------------------------------------------- rename safety, archive, action, tidy file, permissions
+
+/** Two topics `proj-a` and `proj-b` (each with an archive entry) in a fresh folder. */
+async function twoTopics(name: string) {
+	const env = recordEnv(name);
+	for (const topic of ["proj-a", "proj-b"]) {
+		await recordLesson(env, { ...add, topic, description: `${topic} 설명` });
+		await recordLesson(env, { ...add, topic, title: "Gone", description: undefined });
+		await recordLesson(env, { action: "delete", topic, title: "Gone" });
+	}
+	return { env, dirs: await prepareDirs(env.vaultPath, env.dir) };
+}
+
+/** Every file under `dir` with its content, to compare before and after a refused call. */
+function snapshot(dir: string): Record<string, string> {
+	const out: Record<string, string> = {};
+	const walk = (d: string) => {
+		for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+			const f = path.join(d, e.name);
+			if (e.isDirectory()) walk(f);
+			else out[path.relative(dir, f)] = e.isSymbolicLink() ? `-> ${fs.readlinkSync(f)}` : fs.readFileSync(f, "utf8");
+		}
+	};
+	walk(dir);
+	return out;
+}
+
+test("rename: a problem in the second entry (symlinked target group) refuses the whole batch before the first change", async () => {
+	const { env, dirs } = await twoTopics("rename-sym-group");
+	const outside = mkdir(path.join(env.vaultPath, "outside"));
+	fs.symlinkSync(outside, path.join(env.dir, "topics", "project-x"));
+	const before = snapshot(env.dir);
+	await expect(renameTopics(dirs, [{ from: "proj-a", to: "project-y/a" }, { from: "proj-b", to: "project-x/b" }])).rejects.toThrow(/project-x is not a directory/);
+	expect(snapshot(env.dir)).toEqual(before);
+	expect(fs.readdirSync(outside)).toEqual([]);
+});
+
+test("rename: duplicate sources, a bad or unlisted target and symlinks in the archive refuse before any change", async () => {
+	const { env, dirs } = await twoTopics("rename-preflight");
+	const before = snapshot(env.dir);
+	const refused = async (plan: { from: string; to: string }[], re: RegExp) => {
+		await expect(renameTopics(dirs, plan)).rejects.toThrow(re);
+		expect(snapshot(env.dir)).toEqual(before);
+	};
+	await refused([{ from: "proj-a", to: "project-a" }, { from: "proj-a", to: "project-c" }], /named twice as a source/);
+	await refused([{ from: "proj-a", to: "project-a" }, { from: "proj-b", to: "Project-B" }], /Invalid topic|exactly/);
+	await refused([{ from: "proj-a", to: "project-a" }, { from: "proj-b", to: "null" }], /reserved/);
+	// A symlink at the target path is not a listed topic, but it is not free either.
+	fs.symlinkSync(path.join(env.vaultPath, "nowhere.md"), path.join(env.dir, "topics", "project-b.md"));
+	before["topics/project-b.md"] = `-> ${path.join(env.vaultPath, "nowhere.md")}`;
+	await refused([{ from: "proj-a", to: "project-a" }, { from: "proj-b", to: "project-b" }], /already exists and is not a usable note/);
+	fs.rmSync(path.join(env.dir, "topics", "project-b.md"));
+	delete before["topics/project-b.md"];
+	// A hard-linked old archive is refused, as is a symlinked archive file or directory.
+	const archive = path.join(env.dir, "archive");
+	fs.linkSync(path.join(archive, "proj-b.md"), path.join(env.vaultPath, "elsewhere.md"));
+	await refused([{ from: "proj-a", to: "project-a" }, { from: "proj-b", to: "project-b" }], /hard links/);
+	fs.rmSync(path.join(env.vaultPath, "elsewhere.md"));
+	fs.rmSync(path.join(archive, "proj-b.md"));
+	fs.symlinkSync(path.join(env.vaultPath, "elsewhere.md"), path.join(archive, "proj-b.md"));
+	fs.writeFileSync(path.join(env.vaultPath, "elsewhere.md"), "x");
+	const withLink = snapshot(env.dir);
+	await expect(renameTopics(dirs, [{ from: "proj-a", to: "project-a" }, { from: "proj-b", to: "project-b" }])).rejects.toThrow(/symlink/);
+	expect(snapshot(env.dir)).toEqual(withLink);
+	fs.rmSync(path.join(archive, "proj-b.md"));
+	fs.renameSync(archive, path.join(env.vaultPath, "real-archive"));
+	fs.symlinkSync(path.join(env.vaultPath, "real-archive"), archive);
+	await expect(renameTopics(dirs, [{ from: "proj-a", to: "project-a" }])).rejects.toThrow(/is not a directory/);
+	expect(listTopics(dirs.dir)).toEqual(["proj-a", "proj-b"]);
+	expect(fs.readdirSync(path.join(env.vaultPath, "real-archive"))).toEqual(["proj-a.md"]);
+});
+
+test("rename: merging archives refuses an old archive without a lesson and an unclosed fence, and keeps the old archive", async () => {
+	const { env, dirs } = await twoTopics("rename-archive-merge");
+	const archive = path.join(env.dir, "archive");
+	fs.writeFileSync(path.join(archive, "project-a.md"), "# project-a 보관함\n\n## Older\n*meta*\n\n본문\n");
+	// The old archive only has a heading: appending would drop it silently.
+	fs.writeFileSync(path.join(archive, "proj-a.md"), "# proj-a 보관함\n\n손으로 쓴 메모\n");
+	let before = snapshot(env.dir);
+	await expect(renameTopics(dirs, [{ from: "proj-a", to: "project-a" }])).rejects.toThrow(/no lesson/);
+	expect(snapshot(env.dir)).toEqual(before);
+	// An unclosed fence in either file would hide the lessons that follow it.
+	fs.writeFileSync(path.join(archive, "proj-a.md"), "# proj-a 보관함\n\n## Gone\n*m*\n\n```\n코드\n");
+	before = snapshot(env.dir);
+	await expect(renameTopics(dirs, [{ from: "proj-a", to: "project-a" }, { from: "proj-b", to: "project-b" }])).rejects.toThrow(/unclosed code fence/);
+	expect(snapshot(env.dir)).toEqual(before);
+	fs.writeFileSync(path.join(archive, "proj-a.md"), "# proj-a 보관함\n\n## Gone\n*m*\n\n본문\n");
+	fs.writeFileSync(path.join(archive, "project-a.md"), "# project-a 보관함\n\n## Older\n*meta*\n\n```\n코드\n");
+	before = snapshot(env.dir);
+	await expect(renameTopics(dirs, [{ from: "proj-a", to: "project-a" }])).rejects.toThrow(/unclosed code fence/);
+	expect(snapshot(env.dir)).toEqual(before);
+	// A `## ` line inside a fence of the old archive's heading text is not a lesson start.
+	fs.writeFileSync(path.join(archive, "project-a.md"), "# project-a 보관함\n\n## Older\n*meta*\n\n본문\n");
+	fs.writeFileSync(path.join(archive, "proj-a.md"), "# proj-a 보관함\n\n```\n## not a lesson\n```\n\n## Gone\n*m*\n\n본문\n");
+	await renameTopics(dirs, [{ from: "proj-a", to: "project-a" }]);
+	const merged = fs.readFileSync(path.join(archive, "project-a.md"), "utf8");
+	expect(merged).toBe("# project-a 보관함\n\n## Older\n*meta*\n\n본문\n\n## Gone\n*m*\n\n본문\n");
+	expect(fs.existsSync(path.join(archive, "proj-a.md"))).toBe(false);
+	// Normal case kept: an old archive with no archive at the new name is just moved, even when it has no lesson.
+	fs.writeFileSync(path.join(archive, "proj-b.md"), "# proj-b 보관함\n\n메모\n");
+	await renameTopics(dirs, [{ from: "proj-b", to: "project-b" }]);
+	expect(fs.readFileSync(path.join(archive, "project-b.md"), "utf8")).toBe("# proj-b 보관함\n\n메모\n");
+});
+
+test("archive: a delete or replace does not append to an archive with an unclosed fence, and changes nothing", async () => {
+	const env = recordEnv("archive-corrupt");
+	await recordLesson(env, add);
+	await recordLesson(env, { ...add, title: "Second", body: "둘째 본문" });
+	const archive = path.join(env.dir, "archive", `${add.topic}.md`);
+	fs.mkdirSync(path.dirname(archive), { recursive: true });
+	const bad = "# git-worktree 보관함\n\n## Old\n*m*\n\n```\n열린 펜스\n";
+	fs.writeFileSync(archive, bad);
+	const before = snapshot(env.dir);
+	await expect(recordLesson(env, { action: "delete", topic: add.topic, title: "Second" })).rejects.toThrow(/unclosed code fence/);
+	await expect(recordLesson(env, { action: "replace", topic: add.topic, title: "Second", body: "바뀐 본문" })).rejects.toThrow(/unclosed code fence/);
+	expect(snapshot(env.dir)).toEqual(before);
+	// A healthy archive (fences closed, even a heading-like line inside one) still grows as before.
+	fs.writeFileSync(archive, "# git-worktree 보관함\n\n## Old\n*m*\n\n```\n## inside\n```\n");
+	await recordLesson(env, { action: "delete", topic: add.topic, title: "Second" });
+	expect(fs.readFileSync(archive, "utf8")).toContain("## Second\n*2026-11-25 · alpha · devbox · 지움 2026-11-25*");
+});
+
+test("record: an unknown action is refused and never acts as a delete", async () => {
+	const env = recordEnv("record-bad-action");
+	await recordLesson(env, add);
+	const before = snapshot(env.dir);
+	for (const action of ["remove", "DELETE", "", "Delete ", undefined, 3]) {
+		await expect(recordLesson(env, { action: action as never, topic: add.topic, title: add.title })).rejects.toThrow(/Invalid action/);
+	}
+	expect(snapshot(env.dir)).toEqual(before);
+	expect(readNotes(env.dir, add.topic)[0].lessons).toHaveLength(1);
+});
+
+test("tidy file: concurrent processes with different HOME keep every update, under the folder lock", async () => {
+	const env = recordEnv("tidy-cross-process");
+	await recordLesson(env, add);
+	const tidyWorker = path.join(import.meta.dir, "fixtures", "tidy-worker.ts");
+	const workers = 4;
+	const each = 8;
+	const procs = Array.from({ length: workers }, (_, k) => {
+		const home = mkdir(path.join(env.vaultPath, "..", `tidy-home-${path.basename(env.vaultPath)}-${k}`));
+		return Bun.spawn([process.execPath, tidyWorker, env.vaultPath, env.dir, `w${k}`, String(each)], {
+			stderr: "pipe",
+			env: { ...process.env, HOME: home, PI_CODING_AGENT_DIR: path.join(home, "agent") },
+		});
+	});
+	const out = await Promise.all(procs.map(async (p) => ({ code: await p.exited, err: await new Response(p.stderr).text() })));
+	for (const o of out) expect(o.err).toBe("");
+	expect(out.map((o) => o.code)).toEqual(Array(workers).fill(0));
+	const runs = readTidyFile(env.dir).runs as string[];
+	expect(runs).toHaveLength(workers * each);
+	expect(new Set(runs).size).toBe(workers * each);
+	expect(fs.readdirSync(env.dir).sort()).toEqual([".autolearn-tidy.json", "AUTOLEARN.md", "topics"]);
+}, 60_000);
+
+test("tidy file: an unreadable file is left alone and no lock stays behind", async () => {
+	const env = recordEnv("tidy-bad-json");
+	await recordLesson(env, add);
+	const dirs = await prepareDirs(env.vaultPath, env.dir);
+	fs.writeFileSync(path.join(env.dir, ".autolearn-tidy.json"), "{not json");
+	await expect(updateTidyFile(dirs, (raw) => void (raw.x = 1))).rejects.toThrow(/JSON/);
+	expect(fs.readFileSync(path.join(env.dir, ".autolearn-tidy.json"), "utf8")).toBe("{not json");
+	expect(fs.existsSync(path.join(env.dir, ".autolearn-locks"))).toBe(false);
+});
+
+test("writes keep the permission bits of the file they replace and refuse a hard-linked file, the index included", async () => {
+	const env = recordEnv("write-perms");
+	await recordLesson(env, add);
+	const dirs = await prepareDirs(env.vaultPath, env.dir);
+	const note = path.join(env.dir, "topics", `${add.topic}.md`);
+	const index = path.join(env.dir, "AUTOLEARN.md");
+	fs.chmodSync(note, 0o600);
+	fs.chmodSync(index, 0o600);
+	await recordLesson(env, { ...add, title: "Another", body: "다른 본문" });
+	await updateTidyFile(dirs, (raw) => void (raw.a = 1));
+	await updateTidyFile(dirs, (raw) => void (raw.b = 1));
+	const mode = (f: string) => fs.statSync(f).mode & 0o777;
+	expect(mode(note)).toBe(0o600);
+	expect(mode(index)).toBe(0o600);
+	expect(mode(path.join(env.dir, ".autolearn-tidy.json"))).toBe(0o666 & ~process.umask());
+	fs.chmodSync(path.join(env.dir, ".autolearn-tidy.json"), 0o640);
+	await updateTidyFile(dirs, (raw) => void (raw.c = 1));
+	expect(mode(path.join(env.dir, ".autolearn-tidy.json"))).toBe(0o640);
+	// The index is a regular file with two links: the next rebuild must neither write through nor replace it.
+	const other = path.join(env.vaultPath, "outside-copy.md");
+	fs.linkSync(index, other);
+	const copy = fs.readFileSync(other, "utf8");
+	await recordLesson(env, { ...add, title: "Third", body: "셋째 본문" });
+	const res = await recordLesson(env, { ...add, title: "Fourth", body: "넷째 본문" });
+	expect(res.message).toContain("hard links");
+	expect(fs.readFileSync(other, "utf8")).toBe(copy);
+	expect(fs.readFileSync(index, "utf8")).toBe(copy);
+	await expect(rebuildIndex(dirs)).rejects.toThrow(/hard links/);
+});
+
+const modeOf = (f: string) => fs.statSync(f).mode & 0o777;
+
+test("rename: a 0600 note moves as 0600, and an existing archive and its permissions are kept when archives merge", async () => {
+	const { env, dirs } = await twoTopics("rename-private");
+	const topics = path.join(env.dir, "topics");
+	fs.chmodSync(path.join(topics, "proj-a.md"), 0o600);
+	fs.chmodSync(path.join(env.dir, "archive", "proj-a.md"), 0o600);
+	const target = path.join(env.dir, "archive", "project-b.md");
+	fs.writeFileSync(target, "# project-b 보관함\n\n## Older\n*m*\n\n본문\n");
+	fs.chmodSync(target, 0o640);
+	await renameTopics(dirs, [{ from: "proj-a", to: "project-a/main" }, { from: "proj-b", to: "project-b" }]);
+	expect(modeOf(path.join(topics, "project-a", "main.md"))).toBe(0o600);
+	expect(modeOf(path.join(env.dir, "archive", "project-a", "main.md"))).toBe(0o600);
+	// proj-b's archive was merged into the existing one, which keeps its own permission bits.
+	expect(modeOf(path.join(env.dir, "archive", "project-b.md"))).toBe(0o640);
+	expect(fs.readFileSync(path.join(env.dir, "archive", "project-b.md"), "utf8")).toContain("## Gone");
+});
+
+test("move, delete and replace: new notes, archives and the index are never more open than the note they come from", async () => {
+	const env = recordEnv("private-derived");
+	await recordLesson(env, add);
+	await recordLesson(env, { ...add, title: "Second", body: "둘째 본문" });
+	await recordLesson(env, { ...add, title: "Third", body: "셋째 본문" });
+	const note = path.join(env.dir, "topics", `${add.topic}.md`);
+	fs.chmodSync(note, 0o600);
+	// move to a new topic: the new note is private as well.
+	await recordLesson(env, { action: "move", topic: add.topic, title: "Third", toTopic: "other-topic", description: "Other" });
+	expect(modeOf(path.join(env.dir, "topics", "other-topic.md"))).toBe(0o600);
+	// move into an existing topic keeps that note's own bits.
+	fs.chmodSync(path.join(env.dir, "topics", "other-topic.md"), 0o644);
+	await recordLesson(env, { action: "move", topic: add.topic, title: "Second", toTopic: "other-topic" });
+	expect(modeOf(path.join(env.dir, "topics", "other-topic.md"))).toBe(0o644);
+	// the first archive file of a replace and of a delete is private; an existing one keeps its bits.
+	await recordLesson(env, { action: "replace", topic: add.topic, title: add.title, body: "바뀐 본문" });
+	const archive = path.join(env.dir, "archive", `${add.topic}.md`);
+	expect(modeOf(archive)).toBe(0o600);
+	fs.chmodSync(archive, 0o640);
+	await recordLesson(env, { action: "delete", topic: add.topic, title: add.title });
+	expect(modeOf(archive)).toBe(0o640);
+	// A skipped hard link must not affect the permissions of the index.
+	const ignored = path.join(env.vaultPath, "unrelated.md");
+	fs.writeFileSync(ignored, "unrelated");
+	fs.chmodSync(ignored, 0o400);
+	fs.linkSync(ignored, path.join(env.dir, "topics", "ignored.md"));
+	fs.rmSync(path.join(env.dir, "AUTOLEARN.md"));
+	await rebuildIndex(await prepareDirs(env.vaultPath, env.dir));
+	expect(modeOf(path.join(env.dir, "AUTOLEARN.md"))).toBe(0o644 & ~process.umask());
+	fs.chmodSync(path.join(env.dir, "topics", "other-topic.md"), 0o600);
+	fs.rmSync(path.join(env.dir, "AUTOLEARN.md"));
+	await rebuildIndex(await prepareDirs(env.vaultPath, env.dir));
+	expect(modeOf(path.join(env.dir, "AUTOLEARN.md"))).toBe(0o600);
+});
+
+test("rename: an archive folder that cannot be inspected (0600) stops the batch before the first change", async () => {
+	if (process.getuid?.() === 0) return; // root ignores permissions
+	const { env, dirs } = await twoTopics("rename-archive-noperm");
+	const archive = path.join(env.dir, "archive");
+	const before = snapshot(env.dir);
+	fs.chmodSync(archive, 0o600);
+	try {
+		await expect(renameTopics(dirs, [{ from: "proj-a", to: "project-a" }, { from: "proj-b", to: "project-b" }])).rejects.toThrow(/EACCES|permission/i);
+	} finally {
+		fs.chmodSync(archive, 0o755);
+	}
+	expect(snapshot(env.dir)).toEqual(before);
+	expect(listTopics(dirs.dir)).toEqual(["proj-a", "proj-b"]);
+	expect(fs.readFileSync(path.join(env.dir, "AUTOLEARN.md"), "utf8")).toContain("proj-a");
+});
+
+test("rename: a symlinked archive group of the source or of the target refuses the batch without changes", async () => {
+	const env = recordEnv("rename-archive-group-symlink");
+	for (const topic of ["proj-g/a", "proj-h/b"]) {
+		await recordLesson(env, { ...add, topic, description: `${topic} 설명` });
+		await recordLesson(env, { ...add, topic, title: "Gone", description: undefined });
+		await recordLesson(env, { action: "delete", topic, title: "Gone" });
+	}
+	const dirs = await prepareDirs(env.vaultPath, env.dir);
+	const archive = path.join(env.dir, "archive");
+	const outside = mkdir(path.join(env.vaultPath, "outside"));
+	// Source group: archive/proj-g points elsewhere.
+	fs.renameSync(path.join(archive, "proj-g"), path.join(env.vaultPath, "moved-group"));
+	fs.symlinkSync(path.join(env.vaultPath, "moved-group"), path.join(archive, "proj-g"));
+	let before = snapshot(env.dir);
+	await expect(renameTopics(dirs, [{ from: "proj-h/b", to: "project-h/b" }, { from: "proj-g/a", to: "project-g/a" }])).rejects.toThrow(/proj-g is not a directory/);
+	expect(snapshot(env.dir)).toEqual(before);
+	expect(fs.readdirSync(path.join(env.vaultPath, "moved-group"))).toEqual(["a.md"]);
+	fs.rmSync(path.join(archive, "proj-g"));
+	fs.renameSync(path.join(env.vaultPath, "moved-group"), path.join(archive, "proj-g"));
+	// Target group: archive/project-g points outside the folder.
+	fs.symlinkSync(outside, path.join(archive, "project-g"));
+	before = snapshot(env.dir);
+	await expect(renameTopics(dirs, [{ from: "proj-h/b", to: "project-h/b" }, { from: "proj-g/a", to: "project-g/a" }])).rejects.toThrow(/project-g is not a directory/);
+	expect(snapshot(env.dir)).toEqual(before);
+	expect(fs.readdirSync(outside)).toEqual([]);
 });

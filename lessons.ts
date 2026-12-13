@@ -421,6 +421,20 @@ function eachLine(lines: string[], fn: (line: string, inFence: boolean) => void)
 	return fence !== undefined;
 }
 
+/** True when a fenced code block is left open at the end of `text`. */
+const hasOpenFence = (text: string) => eachLine(text.replace(/\r\n?/g, "\n").split("\n"), () => {});
+
+/** Offset in `text` (with `\n` line ends) of the first `## ` heading outside a code fence, or -1. */
+function firstSectionOffset(text: string): number {
+	let at = -1;
+	let offset = 0;
+	eachLine(text.split("\n"), (line, inFence) => {
+		if (at < 0 && !inFence && line.startsWith("## ")) at = offset;
+		offset += line.length + 1;
+	});
+	return at;
+}
+
 /** Drop leading blank lines and trailing whitespace. */
 const trimBlock = (s: string) => s.replace(/^(?:[ \t]*\n)+/, "").trimEnd();
 
@@ -580,14 +594,23 @@ const lstatOrNull = async (p: string) =>
 		throw e;
 	});
 
-/** Write via temp file + rename. Refuses to replace anything but a regular file. */
-async function atomicWrite(file: string, content: string): Promise<void> {
+/**
+ * Write via temp file + rename. Refuses to replace anything but a regular file with a single link
+ * (the same rule `readRegularFile` applies), and the replacement keeps the permission bits of the
+ * file it replaces, so a note made private (0600) is not widened. A new file that holds text taken
+ * from another file (`derivedFrom` is that file's mode) gets at most that file's permission bits.
+ */
+async function atomicWrite(file: string, content: string, derivedFrom?: number): Promise<void> {
 	const st = await lstatOrNull(file);
 	if (st && !st.isFile()) throw new Error(`${file} is not a regular file (symlink?); refusing to write.`);
+	if (st && st.nlink > 1) throw new Error(`${file} has ${st.nlink} hard links; refusing to write.`);
 	const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
-	const fh = await fsp.open(tmp, "wx"); // never reuses an existing path, so the temp is ours to remove
+	// Created with the old permissions from the start (never wider, even for an instant), then set exactly.
+	const mode = st ? st.mode & 0o777 : (derivedFrom ?? 0o666) & 0o666;
+	const fh = await fsp.open(tmp, "wx", mode);
 	try {
 		try {
+			if (st) await fh.chmod(mode);
 			await fh.writeFile(content);
 		} finally {
 			await fh.close();
@@ -639,6 +662,22 @@ const lstatQuiet = (p: string) => {
 		return undefined;
 	}
 };
+
+/** lstat for a check before a write: only a missing path is "absent"; any other error (no permission, ...) is thrown. */
+function lstatStrict(p: string): fs.Stats | undefined {
+	try {
+		return fs.lstatSync(p);
+	} catch (e) {
+		if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+		throw e;
+	}
+}
+
+/** Refuse a path that exists but is not a real directory (a symlink or a file). */
+function checkRealDir(p: string): void {
+	const st = lstatStrict(p);
+	if (st && !st.isDirectory()) throw new Error(`${p} is not a directory (symlink?); refusing to use it.`);
+}
 
 function topicsDirOf(dir: string): string | undefined {
 	const topics = path.join(dir, "topics");
@@ -818,8 +857,7 @@ async function ensureGroup(base: string, topic: string): Promise<void> {
 function checkGroupForRead(base: string, topic: string): void {
 	const slash = topic.indexOf("/");
 	if (slash < 0) return;
-	const st = lstatQuiet(path.join(base, topic.slice(0, slash)));
-	if (st && !st.isDirectory()) throw new Error(`${path.join(base, topic.slice(0, slash))} is not a directory (symlink?); refusing to use it.`);
+	checkRealDir(path.join(base, topic.slice(0, slash)));
 }
 
 /** Remove `<base>/<group>` if a removal left it empty. */
@@ -867,16 +905,20 @@ async function archiveDir(dirs: Dirs): Promise<string> {
 
 /**
  * Append a lesson as it was before a delete (`지움`) or a replace (`고침`) to `archive/<topic>.md`,
- * which search, the prompt and the index never read. The archive only grows.
+ * which search, the prompt and the index never read. The archive only grows. A new archive file gets
+ * at most the permission bits of the note (`noteMode`) the lesson comes from.
  */
-async function archiveLesson(dirs: Dirs, topic: string, l: Lesson, when: string, kind: "지움" | "고침" = "지움"): Promise<string> {
+async function archiveLesson(dirs: Dirs, topic: string, l: Lesson, when: string, kind: "지움" | "고침", noteMode?: number): Promise<string> {
 	const base = await archiveDir(dirs);
 	await ensureGroup(base, topic);
 	const file = path.join(base, `${topic}.md`);
 	await withLock(file, async () => {
-		const prev = readRegularFile(file) ?? `# ${topic} 보관함\n\n지우거나 고치기 전의 교훈을 보관한다. 검색, 주제 목록과 ${INDEX_FILE}에는 나오지 않는다.\n`;
+		const existing = readRegularFile(file);
+		// An open fence in the old text would swallow the lesson appended below, so it would never be found again.
+		if (existing !== undefined && hasOpenFence(existing)) throw new Error(`${file} has an unclosed code fence; fix the archive by hand before recording (the lesson was not changed).`);
+		const prev = existing ?? `# ${topic} 보관함\n\n지우거나 고치기 전의 교훈을 보관한다. 검색, 주제 목록과 ${INDEX_FILE}에는 나오지 않는다.\n`;
 		const meta = `${l.meta ? `${l.meta} · ` : ""}${kind} ${when}`;
-		await atomicWrite(file, `${prev.trimEnd()}\n\n${lessonText({ ...l, meta })}\n`);
+		await atomicWrite(file, `${prev.trimEnd()}\n\n${lessonText({ ...l, meta })}\n`, noteMode);
 	});
 	return file;
 }
@@ -900,7 +942,11 @@ function similarError(similar: SimilarLesson[]): string {
 	].join("\n\n");
 }
 
+const ACTIONS: readonly string[] = ["add", "replace", "delete", "move"];
+
 export async function recordLesson(env: RecordEnv, input: RecordInput): Promise<RecordResult> {
+	// Anything else would fall through to the delete branch below.
+	if (!ACTIONS.includes(input.action)) throw new Error(`Invalid action ${JSON.stringify(input.action)}. Use one of: ${ACTIONS.join(", ")}.`);
 	// Only an add creates a note; replace, delete and move name a topic that already exists.
 	const topic = checkTopic(input.topic, input.action === "add");
 	const title = checkTitle(input.title);
@@ -963,10 +1009,11 @@ export async function recordLesson(env: RecordEnv, input: RecordInput): Promise<
 			// Archive first: if the note write then fails, the lesson exists twice instead of nowhere.
 			check();
 			const when = today(env.now ?? new Date());
+			const noteMode = lstatStrict(file)?.mode;
 			const archived = removed
-				? await archiveLesson(dirs, topic, removed, when)
+				? await archiveLesson(dirs, topic, removed, when, "지움", noteMode)
 				: before
-					? await archiveLesson(dirs, topic, before, when, "고침")
+					? await archiveLesson(dirs, topic, before, when, "고침", noteMode)
 					: undefined;
 			check();
 			await writeOrRemove(dirs.topics, topic, note, content);
@@ -1012,7 +1059,7 @@ async function moveLesson(env: RecordEnv, from: string, title: string, toTopic: 
 				const destText = serializeNote(dest);
 				check();
 				await ensureGroup(dirs.topics, to);
-				await atomicWrite(dst, destText);
+				await atomicWrite(dst, destText, lstatStrict(src)?.mode);
 				check();
 				await writeOrRemove(dirs.topics, from, source, serializeNote(source));
 				return { bytes: Buffer.byteLength(destText), title: lesson.title };
@@ -1106,31 +1153,81 @@ export function listTopics(dir: string): string[] {
 }
 
 /**
- * Apply renames. Every target is checked first (valid, not existing, not duplicated), so nothing
- * changes when one would collide. Each note is rewritten under its new name (the H1 follows) before
- * the old file is removed; its archive file follows when the new archive name is free. The whole
- * rename runs under the folder lock, so other processes cannot write between its steps.
+ * Apply renames. Everything that can be known beforehand is checked first, so nothing changes
+ * when one entry cannot be done: every source exists once, every target is a valid name that is
+ * not taken (by any file, not just a listed note) and not repeated, no note, group directory,
+ * archive or archive file on either side is a symlink, a hard-linked or otherwise unsafe file,
+ * and no archive would hide a lesson (an unclosed code fence) or be dropped when merged (an old
+ * archive that has no `## ` lesson to append to an existing one). Each note is then rewritten
+ * under its new name (the H1 follows) before the old file is removed; its archive file follows
+ * when the new archive name is free, otherwise its lessons are appended to the existing one. The
+ * whole rename runs under the folder lock, so other processes cannot write between its steps.
  */
 export async function renameTopics(dirs: Dirs, plan: Rename[]): Promise<string[]> {
 	if (!plan.length) return [];
 	return withFolderLock(dirs.dir, (check) => renameTopicsLocked(dirs, plan, check));
 }
 
+/**
+ * Read the old archive and the one at its new name, and refuse what would hide or drop a lesson: an
+ * unclosed code fence in either, or an old archive with no `## ` lesson that has an archive to join.
+ * Returns the merged text, or undefined when the new name is free (the old file is just moved).
+ */
+function mergeArchives(oldPath: string, newPath: string): string | undefined {
+	const old = readRegularFile(oldPath);
+	if (old === undefined) throw new Error(`${oldPath} disappeared.`);
+	if (hasOpenFence(old)) throw new Error(`${oldPath} has an unclosed code fence; fix the archive by hand first.`);
+	const target = readRegularFile(newPath);
+	if (target === undefined) return undefined;
+	if (hasOpenFence(target)) throw new Error(`${newPath} has an unclosed code fence; fix the archive by hand first.`);
+	const text = old.replace(/\r\n?/g, "\n");
+	const at = firstSectionOffset(text);
+	if (at < 0) throw new Error(`${oldPath} has no lesson (\`## \` section) to add to the existing ${newPath}; fix or remove it by hand first.`);
+	// The archive only grows: the old file's lessons are appended to the existing one.
+	return `${target.trimEnd()}\n\n${text.slice(at).trimEnd()}\n`;
+}
+
 async function renameTopicsLocked(dirs: Dirs, plan: Rename[], check: () => void): Promise<string[]> {
 	const existing = new Set(listTopics(dirs.dir));
+	const archive = path.join(dirs.dir, "archive");
+	const sources = new Set<string>();
 	const targets = new Set<string>();
+	const jobs: { r: Rename; oldArchive?: string; newArchive?: string }[] = [];
+	// Every check below treats only a missing path as "absent": any other error stops here, before the first change.
+	checkRealDir(archive);
+	const hasArchive = lstatStrict(archive) !== undefined;
 	for (const r of plan) {
 		if (!existing.has(r.from)) throw new Error(`Topic "${r.from}" does not exist.`);
+		if (sources.has(r.from)) throw new Error(`Topic "${r.from}" is named twice as a source; nothing was renamed.`);
+		sources.add(r.from);
 		if (r.from === r.to) throw new Error(`"${r.from}" would be renamed to itself.`);
+		if (checkTopic(r.to) !== r.to) throw new Error(`Invalid topic "${r.to}": use the lower-case name exactly; nothing was renamed.`);
 		if (existing.has(r.to) || targets.has(r.to))
 			throw new Error(`Topic "${r.to}" already exists; nothing was renamed.`);
 		targets.add(r.to);
+		// The target must be free, whatever is there (a symlink or a directory is not listed as a topic), and its group a real directory.
+		checkGroupForRead(dirs.topics, r.to);
+		const dst = path.join(dirs.topics, `${r.to}.md`);
+		if (lstatStrict(dst)) throw new Error(`${dst} already exists and is not a usable note; nothing was renamed.`);
+		// Refuse notes that cannot be rewritten safely before touching anything.
+		loadNote(dirs.topics, r.from);
+		const job: (typeof jobs)[number] = { r };
+		jobs.push(job);
+		if (!hasArchive) continue;
+		checkGroupForRead(archive, r.from);
+		checkGroupForRead(archive, r.to);
+		const oldArchive = path.join(archive, `${r.from}.md`);
+		const newArchive = path.join(archive, `${r.to}.md`);
+		if (lstatStrict(oldArchive) === undefined) continue;
+		try {
+			mergeArchives(oldArchive, newArchive);
+		} catch (e) {
+			throw new Error(`${e instanceof Error ? e.message : String(e)} Nothing was renamed.`);
+		}
+		Object.assign(job, { oldArchive, newArchive });
 	}
-	// Refuse notes that cannot be rewritten safely before touching anything.
-	for (const r of plan) loadNote(dirs.topics, r.from);
 	const done: string[] = [];
-	const archive = path.join(dirs.dir, "archive");
-	for (const r of plan) {
+	for (const { r, oldArchive, newArchive } of jobs) {
 		const src = path.join(dirs.topics, `${r.from}.md`);
 		const dst = path.join(dirs.topics, `${r.to}.md`);
 		const [first, second] = [src, dst].sort();
@@ -1139,33 +1236,31 @@ async function renameTopicsLocked(dirs: Dirs, plan: Rename[], check: () => void)
 			withLock(second, async () => {
 				const note = loadNote(dirs.topics, r.from);
 				if (!note) throw new Error(`Topic "${r.from}" disappeared while renaming.`);
-				if (readRegularFile(dst) !== undefined) throw new Error(`Topic "${r.to}" appeared while renaming; stopped after: ${done.join(", ") || "nothing"}.`);
+				// The group is verified before anything under it is read or written.
+				checkGroupForRead(dirs.topics, r.to);
 				await ensureGroup(dirs.topics, r.to);
-				await atomicWrite(dst, serializeNote({ ...note, topic: r.to }));
+				if (lstatStrict(dst)) throw new Error(`Topic "${r.to}" appeared while renaming; stopped after: ${done.join(", ") || "nothing"}.`);
+				await atomicWrite(dst, serializeNote({ ...note, topic: r.to }), lstatStrict(src)?.mode);
 				await fsp.rm(src, { force: true });
 				await pruneGroup(dirs.topics, r.from);
 			}),
 		);
-		let note = `${r.from} → ${r.to}`;
-		const oldArchive = path.join(archive, `${r.from}.md`);
-		if (lstatQuiet(oldArchive)?.isFile()) {
-			const newArchive = path.join(archive, `${r.to}.md`);
+		if (oldArchive && newArchive) {
+			checkGroupForRead(archive, r.to);
 			await ensureGroup(archive, r.to);
 			check();
 			await withLock(newArchive, async () => {
-				const target = readRegularFile(newArchive);
-				if (target === undefined) await fsp.rename(oldArchive, newArchive);
+				// Checked again: the files could have changed since the check before the first change.
+				const merged = mergeArchives(oldArchive, newArchive);
+				if (merged === undefined) await fsp.rename(oldArchive, newArchive);
 				else {
-					// The archive only grows: append the old file's lessons to the existing one.
-					const old = readRegularFile(oldArchive) ?? "";
-					const at = old.search(/^## /m);
-					if (at >= 0) await atomicWrite(newArchive, `${target.trimEnd()}\n\n${old.slice(at).trimEnd()}\n`);
+					await atomicWrite(newArchive, merged);
 					await fsp.rm(oldArchive, { force: true });
 				}
 			});
 			await pruneGroup(archive, r.from);
 		}
-		done.push(note);
+		done.push(`${r.from} → ${r.to}`);
 	}
 	await writeIndex(dirs);
 	return done;
@@ -1240,19 +1335,22 @@ export async function updateIndex(dirs: Dirs): Promise<IndexResult> {
 	return withFolderLock(dirs.dir, () => writeIndex(dirs));
 }
 
+/** Only notes included in a new index contribute to its permissions. */
+function newIndexMode(topics: string, notes: Note[]): number {
+	let mode = 0o666;
+	for (const note of notes) mode &= fs.lstatSync(path.join(topics, `${note.topic}.md`)).mode;
+	return mode;
+}
+
 /** updateIndex for a caller that already holds the folder lock. */
 async function writeIndex(dirs: Dirs): Promise<IndexResult> {
 	const file = path.join(dirs.dir, INDEX_FILE);
 	const written = await withLock(file, async () => {
-		const content = renderIndex(readNotes(dirs.dir));
-		let current: string | undefined;
-		try {
-			current = readRegularFile(file);
-		} catch {
-			current = undefined; // atomicWrite refuses a symlink and reports it
-		}
+		const notes = readNotes(dirs.dir);
+		const content = renderIndex(notes);
+		const current = readRegularFile(file);
 		if (current === content) return false;
-		await atomicWrite(file, content);
+		await atomicWrite(file, content, current === undefined ? newIndexMode(dirs.topics, notes) : undefined);
 		return true;
 	});
 	const removed: string[] = [];
@@ -1749,10 +1847,14 @@ export function readTidyFile(dir: string): Raw {
 	}
 }
 
-/** Read, change and atomically rewrite `.autolearn-tidy.json`, keeping keys `mutate` does not touch. */
+/**
+ * Read, change and atomically rewrite `.autolearn-tidy.json`, keeping keys `mutate` does not touch.
+ * Takes the folder lock itself: never call it from inside `withFolderLock`.
+ */
 export async function updateTidyFile(dirs: Dirs, mutate: (raw: Raw) => void): Promise<Raw> {
 	const file = tidyFile(dirs.dir);
-	return withLock(file, async () => {
+	// Read, change and write under the folder lock, so another process cannot change the file in between.
+	return withFolderLock(dirs.dir, (check) => withLock(file, async () => {
 		const text = readRegularFile(file);
 		let raw: Raw = {};
 		if (text !== undefined) {
@@ -1765,9 +1867,10 @@ export async function updateTidyFile(dirs: Dirs, mutate: (raw: Raw) => void): Pr
 			raw = parsed;
 		}
 		mutate(raw);
+		check();
 		await atomicWrite(file, `${JSON.stringify(raw, null, 1)}\n`);
 		return raw;
-	});
+	}));
 }
 
 /** Newest modification time (ms) of the topic notes, 0 when there are none. Sync tools keep the writer's mtime. */
