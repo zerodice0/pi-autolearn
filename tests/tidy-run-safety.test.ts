@@ -30,9 +30,11 @@ afterAll(() => {
 });
 
 const mk = (topic: string, lessons: Note["lessons"]): Note => ({ topic, description: "d", frontExtra: [], intro: "", lessons });
+/** Yesterday (local): a fixed date would in time turn the note into a `small` finding as well. */
+const recent = new Date(Date.now() - 86_400_000).toLocaleDateString("sv-SE");
 const signing = (n: number) => ({
 	title: `첫 실기기 빌드가 서명에서 멈추면 재시도한다 ${n}`,
-	meta: `2026-11-30 · app · ${n % 2 ? "server" : "laptop"}`,
+	meta: `${recent} · app · ${n % 2 ? "server" : "laptop"}`,
 	body: "새 워크트리의 첫 실기기 설치는 codesign이 프로비저닝 프로필을 늦게 받아 실패하므로 같은 명령을 다시 실행한다.",
 });
 const schedule: Schedule = {

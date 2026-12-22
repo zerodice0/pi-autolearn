@@ -214,9 +214,11 @@ test("timers: install writes the files and enables them, a changed setting is no
 });
 
 const mk = (topic: string, lessons: Note["lessons"]): Note => ({ topic, description: "d", frontExtra: [], intro: "", lessons });
+/** Yesterday (local): a fixed date would in time turn the note into a `small` finding as well. */
+const recent = new Date(Date.now() - 86_400_000).toLocaleDateString("sv-SE");
 const signing = (n: number) => ({
 	title: `첫 실기기 빌드가 서명에서 멈추면 재시도한다 ${n}`,
-	meta: `2026-11-30 · app · ${n % 2 ? "server" : "laptop"}`,
+	meta: `${recent} · app · ${n % 2 ? "server" : "laptop"}`,
 	body: "새 워크트리의 첫 실기기 설치는 codesign이 프로비저닝 프로필을 늦게 받아 실패하므로 같은 명령을 다시 실행한다.",
 });
 
@@ -392,7 +394,7 @@ test("timer run: tidies the owner's folder once, records the result, and skips w
 	expect(runs).toHaveLength(1);
 	expect(runs[0]).toMatchObject({ host: "server", status: "ok", findings: 1, changes: { replace: 1, delete: 1 } });
 	// The replaced lesson keeps its date (a tidy run learns nothing new) and is marked as written by a tidy turn.
-	expect(fs.readFileSync(path.join(dir, "topics", "a.md"), "utf8")).toContain("*2026-11-30 · app · server · 자동 정리*\n\n합친 본문");
+	expect(fs.readFileSync(path.join(dir, "topics", "a.md"), "utf8")).toContain(`*${recent} · app · server · 자동 정리*\n\n합친 본문`);
 
 	// Later firings the same day do nothing and record nothing.
 	const again = fakePi({ "autolearn-tidy": dir }, agentDir);
