@@ -5,18 +5,23 @@
  */
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
+import { endianness } from "node:os";
 import * as path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { EMBEDDING_MISSING, type EmbeddingApi, type EmbeddingInfo } from "./embedding-link.ts";
 import { type LockFile, tryLockFile, withFileLockSync } from "./lockfile.ts";
 import {
-	type Lesson, type Note, REFERENCE_NOTICE, type SearchAnswer, SEARCH_LEGACY_LIMIT, SEARCH_MAX_BYTES, readNotes, requestedSearchLimit, searchLessonsDetail, searchLimit, searchTopic, show, truncateBytes, wholeBlocks,
+	type Lesson, type Note, REFERENCE_NOTICE, type SearchAnswer, SEARCH_LEGACY_LIMIT, SEARCH_MAX_BYTES, readNotesShared, requestedSearchLimit, searchLessonsDetail, searchLimit, searchTopic, show, truncateBytes, wholeBlocks,
 } from "./lessons.ts";
 
 /** Lessons that are embedded inside a search; more than this are filled in the background. */
 export const INLINE_MAX = 16;
 const BUILD_BATCH = 16;
 const BUILD_TIMEOUT_MS = 30_000;
+const BUILD_NOTE_REFRESH_MS = 1_000;
+/** The build saves again once this many times the last save's own duration has passed: a small cache is saved after almost every batch, and saving a big one stays a small share of the build. */
+const BUILD_FLUSH_RATIO = 20;
+const BUILD_PENDING_MAX = 4_096;
 /** Less than this left of a search's time budget is not worth a document request. */
 const INLINE_MIN_LEFT_MS = 250;
 /** The most a search waits for the cache file lock, and only while its time budget lasts; then it answers without saving vectors. */
@@ -40,16 +45,30 @@ export interface LessonDoc {
 	key: string;
 }
 
-export function lessonDocs(notes: Note[], info: Pick<EmbeddingInfo, "model" | "docFormat">): LessonDoc[] {
-	return notes.flatMap((n) =>
-		n.lessons.map((l) => ({
-			topic: n.topic,
-			lesson: l,
-			title: l.title,
-			text: `${n.topic}\n${l.body}`,
-			key: sha(JSON.stringify([info.model, info.docFormat, l.title, n.topic, l.body])),
-		})),
-	);
+const lessonDocMemo = new WeakMap<Lesson, { model: string; docFormat: string; doc: LessonDoc }>();
+
+export function lessonDocs(notes: readonly Note[], { model, docFormat }: Pick<EmbeddingInfo, "model" | "docFormat">): LessonDoc[] {
+	const docs: LessonDoc[] = [];
+	for (const { topic, lessons } of notes) {
+		for (const lesson of lessons) {
+			const frozen = Object.isFrozen(lesson);
+			const hit = frozen ? lessonDocMemo.get(lesson) : undefined;
+			if (hit && hit.model === model && hit.docFormat === docFormat && hit.doc.topic === topic) {
+				docs.push(hit.doc);
+				continue;
+			}
+			const doc: LessonDoc = {
+				topic,
+				lesson,
+				title: lesson.title,
+				text: `${topic}\n${lesson.body}`,
+				key: sha(JSON.stringify([model, docFormat, lesson.title, topic, lesson.body])),
+			};
+			if (frozen) lessonDocMemo.set(lesson, { model, docFormat, doc: Object.freeze(doc) });
+			docs.push(doc);
+		}
+	}
+	return docs;
 }
 
 // ---------------------------------------------------------------- vector cache (per host, outside the vault)
@@ -68,16 +87,17 @@ export function cacheBase(dir: string): string {
 }
 const cacheFile = (dir: string) => `${cacheBase(dir)}.json`;
 
+const LITTLE_ENDIAN = endianness() === "LE";
 const toB64 = (v: Float32Array) => {
-	const buf = Buffer.alloc(v.length * 4);
-	for (let i = 0; i < v.length; i++) buf.writeFloatLE(v[i], i * 4);
-	return buf.toString("base64");
+	const buf = Buffer.from(v.buffer, v.byteOffset, v.byteLength);
+	return (LITTLE_ENDIAN ? buf : Buffer.from(buf).swap32()).toString("base64");
 };
 const fromB64 = (s: string, dim: number): Float32Array | undefined => {
 	const buf = Buffer.from(s, "base64");
 	if (buf.length !== dim * 4) return undefined;
 	const out = new Float32Array(dim);
-	for (let i = 0; i < dim; i++) out[i] = buf.readFloatLE(i * 4);
+	if (!LITTLE_ENDIAN) buf.swap32();
+	new Uint8Array(out.buffer).set(buf);
 	return out;
 };
 
@@ -86,7 +106,7 @@ const fits = (c: CacheFile, info: EmbeddingInfo) => c.version === 1 && c.model =
 function readCacheFile(file: string): CacheFile | undefined {
 	try {
 		const c = JSON.parse(fs.readFileSync(file, "utf8"));
-		return c && typeof c === "object" && c.vectors && typeof c.vectors === "object" ? (c as CacheFile) : undefined;
+		return c && typeof c === "object" && c.vectors && typeof c.vectors === "object" && !Array.isArray(c.vectors) ? (c as CacheFile) : undefined;
 	} catch {
 		return undefined;
 	}
@@ -154,9 +174,24 @@ export function writeVectors(dir: string, info: EmbeddingInfo, added: Map<string
 	const file = cacheFile(dir);
 	const save = () => {
 		const old = readCacheFile(file);
-		const vectors: Record<string, string> = old && fits(old, info) ? { ...old.vectors } : {};
-		for (const [k, v] of added) vectors[k] = toB64(v);
-		if (keep) for (const k of Object.keys(vectors)) if (!keep.has(k)) delete vectors[k];
+		const current = old && fits(old, info) ? old.vectors : undefined;
+		const vectors: Record<string, string> = current ?? {};
+		let changed = !current;
+		for (const [k, v] of added) {
+			if (keep && !keep.has(k)) continue;
+			const encoded = toB64(v);
+			if (vectors[k] === encoded) continue;
+			vectors[k] = encoded;
+			changed = true;
+		}
+		if (keep) {
+			for (const k of Object.keys(vectors)) {
+				if (keep.has(k)) continue;
+				delete vectors[k];
+				changed = true;
+			}
+		}
+		if (!changed) return;
 		const next: CacheFile = { version: 1, model: info.model, dim: info.dim, docFormat: info.docFormat, vectors };
 		const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
 		try {
@@ -209,8 +244,8 @@ export const pendingBuild = (dir: string) => building.get(dir);
 
 /**
  * Start filling the vault's cache in the background: lessons without a vector are embedded in small
- * batches and saved after each one. Returns false when this process already builds it or another
- * session on this host holds the build lock. Never throws.
+ * batches and saved periodically and on exit. Returns false when this process already builds it or
+ * another session on this host holds the build lock. Never throws.
  */
 function startBuild(dir: string, first: EmbeddingInfo, getEmbedding: () => EmbeddingApi | undefined, blocked?: Blocked): boolean {
 	if (building.has(dir) || blocked?.()) return false;
@@ -218,34 +253,82 @@ function startBuild(dir: string, first: EmbeddingInfo, getEmbedding: () => Embed
 	if (!lock) return false;
 	const run = (async () => {
 		let info = first;
-		for (;;) {
-			const docs = lessonDocs(readNotes(dir), info);
-			const keep = new Set(docs.map((d) => d.key));
-			const have = readVectorCache(dir, info);
-			const todo = docs.filter((d) => !have.has(d.key));
-			if (!todo.length) {
-				writeVectors(dir, info, new Map(), keep);
-				return;
+		const pending = new Map<string, Float32Array>();
+		const flush = (keep?: Set<string>) => {
+			try {
+				writeVectors(dir, info, pending, keep);
+			} finally {
+				// Do not retry a failed write on exit.
+				pending.clear();
 			}
-			const batch = todo.slice(0, BUILD_BATCH);
-			// The vault may have been switched off since the last batch: nothing more is sent then.
-			if (blocked?.()) return;
-			// The event bus of an unloaded extension no longer answers after /reload.
-			const r = await getEmbedding()?.embedDocuments(batch.map((d) => ({ title: d.title, text: d.text })), { timeoutMs: BUILD_TIMEOUT_MS, batch: BUILD_BATCH });
-			if (!r) return;
-			if (r.info.model !== info.model || r.info.dim !== info.dim || r.info.docFormat !== info.docFormat) {
-				info = r.info;
-				continue;
+		};
+		const loadHave = () => new Set(readVectorCache(dir, info).keys());
+		const keep = new Set<string>();
+		const todo: LessonDoc[] = [];
+		let next = 0;
+		let lastRead = 0;
+		let lastSave = 0;
+		let saveMs = 0;
+		try {
+			let have = loadHave();
+			for (;;) {
+				if (next === todo.length || Date.now() - lastRead >= BUILD_NOTE_REFRESH_MS) {
+					keep.clear();
+					todo.length = 0;
+					next = 0;
+					for (const doc of lessonDocs(readNotesShared(dir), info)) {
+						if (keep.has(doc.key)) continue;
+						keep.add(doc.key);
+						if (!have.has(doc.key) && !pending.has(doc.key)) todo.push(doc);
+					}
+					lastRead = Date.now();
+					if (!todo.length) {
+						flush(keep);
+						return;
+					}
+				}
+				if (pending.size && (pending.size >= BUILD_PENDING_MAX || Date.now() - lastSave >= BUILD_FLUSH_RATIO * saveMs)) {
+					const from = Date.now();
+					flush();
+					have = loadHave();
+					lastSave = Date.now();
+					saveMs = lastSave - from;
+					continue;
+				}
+				const batch: LessonDoc[] = [];
+				while (next < todo.length && batch.length < BUILD_BATCH) {
+					const doc = todo[next++];
+					// Another session may have saved this key before the last flush.
+					if (!have.has(doc.key)) batch.push(doc);
+				}
+				if (!batch.length) continue;
+				// The vault may have been switched off since the last batch: nothing more is sent then.
+				if (blocked?.()) return;
+				// The event bus of an unloaded extension no longer answers after /reload.
+				const r = await getEmbedding()?.embedDocuments(batch.map((d) => ({ title: d.title, text: d.text })), { timeoutMs: BUILD_TIMEOUT_MS, batch: BUILD_BATCH });
+				if (!r) return;
+				if (r.info.model !== info.model || r.info.dim !== info.dim || r.info.docFormat !== info.docFormat) {
+					pending.clear();
+					info = r.info;
+					have = loadHave();
+					next = todo.length;
+					continue;
+				}
+				for (let i = 0; i < batch.length; i++) pending.set(batch[i].key, r.vectors[i]);
+				lock.touch();
 			}
-			writeVectors(dir, info, new Map(batch.map((d, i) => [d.key, r.vectors[i]] as const)));
-			lock.touch();
+		} finally {
+			if (pending.size) flush();
 		}
 	})()
-		.catch(() => {})
 		.finally(() => {
-			lock.release();
-			building.delete(dir);
-		});
+			try {
+				lock.release();
+			} finally {
+				building.delete(dir);
+			}
+		})
+		.catch(() => {});
 	building.set(dir, run);
 	return true;
 }
@@ -256,7 +339,7 @@ function startBuild(dir: string, first: EmbeddingInfo, getEmbedding: () => Embed
 export type TidyVectors = { vectors: Float32Array[] } | { reason: string };
 
 /** `tidyVectors` from the cache alone, without contacting the server; undefined unless every lesson has a vector. */
-export function cachedTidyVectors(dir: string, notes: Note[], info: EmbeddingInfo | undefined): Float32Array[] | undefined {
+export function cachedTidyVectors(dir: string, notes: readonly Note[], info: EmbeddingInfo | undefined): Float32Array[] | undefined {
 	if (!info) return undefined;
 	try {
 		const vectors = readVectorCache(dir, info, true);
@@ -276,7 +359,7 @@ export function cachedTidyVectors(dir: string, notes: Note[], info: EmbeddingInf
  */
 export async function tidyVectors(
 	dir: string,
-	notes: Note[],
+	notes: readonly Note[],
 	opts: { embedding: () => EmbeddingApi | undefined; wait: boolean; child?: boolean; blocked?: Blocked },
 ): Promise<TidyVectors> {
 	try {
@@ -402,7 +485,7 @@ async function semanticAnswer(
 	}
 
 	const topic = searchTopic(q.topic);
-	const docs = lessonDocs(readNotes(dir), query.info);
+	const docs = lessonDocs(readNotesShared(dir), query.info);
 	const scoped = docs.filter((d) => !topic || d.topic === topic || d.topic.startsWith(`${topic}/`));
 	if (!scoped.length) return lexical("검색할 교훈이 없음");
 	const vectors = readVectorCache(dir, query.info, !!opts.child);

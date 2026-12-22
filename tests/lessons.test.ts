@@ -6,10 +6,11 @@ import * as path from "node:path";
 import {
 	DEFAULT_RULES, NOTE_WARN_BYTES, defaultVaultOf, TopicCache, auditLessons, buildPromptBlock, startTidy, finishTidy, newTidyId, reviewedKeys, discoverVaults, findingKey,
 	parseConfig, parseNote, pendingFindings, prepareDirs, readTidyState, renderIndex, tidyDue, titleSimilarity,
-	MEANING_PAIR_COS, closestPairs, findingLine, stillReviewed, checkDirs, defaultSearchLimit, requestedSearchLimit, searchLessonsDetail, isExclusive, isProjectTopic, listTopics, ownTopics, planGroup, planPrefixMigration, planRename, renameTopics, projectRoot, projectTopic, readNotes, recordLesson, resolveProject, searchLessons, searchLimit, searchTopic, serializeNote,
+	findingLine, stillReviewed, checkDirs, defaultSearchLimit, requestedSearchLimit, searchLessonsDetail, isExclusive, isProjectTopic, listTopics, ownTopics, planGroup, planPrefixMigration, planRename, renameTopics, projectRoot, projectTopic, readNotes, recordLesson, resolveProject, searchLessons, searchLimit, searchTopic, serializeNote,
 	replacedMeta, REFERENCE_NOTICE, readTidyFile, updateTidyFile, similarLessons, lessonTokens, setProjectChoice, updateConfig, vaultChoices, rebuildIndex, updateIndex, findConflictCopies, conflictLines, conflictWarning, notesSignature,
 } from "../lessons.ts";
 import type { Note, RecordInput } from "../lessons.ts";
+import { MEANING_PAIR_COS, closestPairs } from "../neighbors.ts";
 
 const repo = path.resolve(import.meta.dir, "..");
 const tempParent = path.join(repo, ".test-tmp");

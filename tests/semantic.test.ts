@@ -262,6 +262,48 @@ test("cache: many missing lessons are answered by word search while the cache fi
 	expect(Object.keys(JSON.parse(fs.readFileSync(`${cacheBase(dir)}.json`, "utf8")).vectors)).toHaveLength(INLINE_MAX + 2);
 });
 
+test("cache: a build saves completed batches when the server stops answering and resumes with the rest", async () => {
+	const lessonTitles = Array.from({ length: 2 * INLINE_MAX + 3 }, (_, i) => `item ${i}`);
+	writeNote("many", lessonTitles.map((title, i) => lesson(title, `car ${i}`)));
+	const s = fakeEmbedding();
+	const docs = s.api.embedDocuments;
+	let unanswered: string[] | undefined;
+	s.api.embedDocuments = async (...args) => {
+		if (!unanswered && s.docCalls.length === 1) {
+			unanswered = args[0].map((d) => d.title);
+			return undefined;
+		}
+		return docs(...args);
+	};
+	await search(s.api, { query: "car" });
+	await pendingBuild(dir);
+	expect(unanswered).toEqual(lessonTitles.slice(INLINE_MAX, 2 * INLINE_MAX));
+	expect(s.docTitles).toEqual(lessonTitles.slice(0, INLINE_MAX));
+	expect(Object.keys(JSON.parse(fs.readFileSync(`${cacheBase(dir)}.json`, "utf8")).vectors)).toHaveLength(INLINE_MAX);
+
+	const resumed = fakeEmbedding();
+	await search(resumed.api, { query: "car" });
+	await pendingBuild(dir);
+	expect(resumed.docTitles).toEqual(lessonTitles.slice(INLINE_MAX));
+});
+
+test("cache: a blocked build saves completed vectors without sending another batch", async () => {
+	const lessonTitles = Array.from({ length: INLINE_MAX + 3 }, (_, i) => `item ${i}`);
+	writeNote("many", lessonTitles.map((title, i) => lesson(title, `car ${i}`)));
+	const s = fakeEmbedding();
+	const docs = s.api.embedDocuments;
+	let blocked = false;
+	s.api.embedDocuments = async (...args) => {
+		const result = await docs(...args);
+		blocked = true;
+		return result;
+	};
+	await searchLessonsSemantic(dir, { query: "car" }, { embedding: s.api, blocked: () => blocked ? "꺼져 있음" : undefined });
+	await pendingBuild(dir);
+	expect(s.docTitles).toEqual(lessonTitles.slice(0, INLINE_MAX));
+	expect(Object.keys(JSON.parse(fs.readFileSync(`${cacheBase(dir)}.json`, "utf8")).vectors)).toHaveLength(INLINE_MAX);
+});
+
 test("cache: one session per host builds; a live lock keeps others out and a dead one is taken over", async () => {
 	writeNote("many", Array.from({ length: INLINE_MAX + 3 }, (_, i) => lesson(`item ${i}`, `car number ${i}`)));
 	const s = fakeEmbedding();

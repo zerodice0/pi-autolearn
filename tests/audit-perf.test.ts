@@ -4,9 +4,10 @@ import { test, expect, beforeAll, afterAll } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
-	NeighborCache, NOTE_WARN_BYTES, SIMILAR_SCORE, SIMILAR_WEAK_SCORE, SimilarityModel, WordPairCache, auditLessons, auditLessonsAsync, closestPairs, closestPairsAsync,
+	NOTE_WARN_BYTES, SIMILAR_SCORE, SIMILAR_WEAK_SCORE, SimilarityModel, WordPairCache, auditLessons, auditLessonsAsync,
 	noteCacheBytesHeld, parseNote, readNotes, serializeNote, type Lesson, type Note,
 } from "../lessons.ts";
+import { NeighborCache, closestPairs, closestPairsAsync, loadNeighbors, saveNeighbors } from "../neighbors.ts";
 import { readVectorCache, writeVectors } from "../semantic.ts";
 
 const repo = path.resolve(import.meta.dir, "..");
@@ -129,6 +130,57 @@ test("closestPairs with a NeighborCache: a new vector as close as the kept close
 	closestPairs(next, 0, fresh);
 	expect(cache.state!.bestJ[0]).toBe(1);
 	expect(Array.from(cache.state!.bestJ)).toEqual(Array.from(fresh.state!.bestJ));
+});
+
+test("persisted neighbors keep the same pairs and cosines across additions, edits and deletions", () => {
+	const file = path.join(suite, "neighbors-roundtrip.json");
+	const v = [[1, 0], [0.99, 0.1], [0, 1], [-0.1, 0.99], [-1, 0], [-0.99, 0.1]];
+	const appended = [...v, [0.995, 0.01]];
+	const edited = appended.map((row, i) => i === 1 ? [0.02, 1] : row);
+	const deleted = edited.slice(1);
+	const cache = new NeighborCache();
+	closestPairs(v, -1, cache);
+	saveNeighbors(file, cache);
+	const stamp = new Date("2000-01-01T00:00:00Z");
+	fs.utimesSync(file, stamp, stamp);
+	const unchanged = loadNeighbors(file);
+	expect(closestPairs(v, -1, unchanged)).toEqual(referencePairs(v, -1));
+	saveNeighbors(file, unchanged);
+	expect(fs.statSync(file).mtimeMs).toBe(stamp.getTime());
+	for (const vectors of [appended, edited, deleted]) {
+		const loaded = loadNeighbors(file);
+		expect(loaded.state).toBeDefined();
+		expect(closestPairs(vectors, -1, loaded)).toEqual(referencePairs(vectors, -1));
+		saveNeighbors(file, loaded);
+	}
+	const singleton = new NeighborCache();
+	closestPairs([v[0]], -1, singleton);
+	saveNeighbors(file, singleton);
+	expect(loadNeighbors(file).state!.bestCos[0]).toBe(-Infinity);
+});
+
+test("unusable neighbor files do not affect the result of a fresh comparison", () => {
+	const file = path.join(suite, "neighbors-invalid.json");
+	const v = vectorSet(44, 9, 27);
+	const want = referencePairs(v, -1);
+	const cache = new NeighborCache();
+	closestPairs(v, -1, cache);
+	saveNeighbors(file, cache);
+	const data = fs.readFileSync(file, "utf8");
+	const valid = JSON.parse(data);
+	for (const broken of [
+		data.slice(0, -1),
+		JSON.stringify({ ...valid, rows: valid.rows.slice(1) }),
+		JSON.stringify({ ...valid, bestJ: [v.length, ...valid.bestJ.slice(1)] }),
+	]) {
+		fs.writeFileSync(file, broken);
+		const loaded = loadNeighbors(file);
+		expect(loaded.state).toBeUndefined();
+		expect(closestPairs(v, -1, loaded)).toEqual(want);
+	}
+	// Individually valid entries for another dimension must never be used.
+	fs.writeFileSync(file, JSON.stringify({ ...valid, dim: valid.dim + 1, bestJ: v.map(() => -1), bestCos: v.map(() => null) }));
+	expect(closestPairs(v, -1, loadNeighbors(file))).toEqual(want);
 });
 
 test("closestPairsAsync answers like closestPairs and lets other callbacks run meanwhile", async () => {

@@ -10,6 +10,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { withFolderLock } from "./folderlock.ts";
 import { type LockFile, tryLockFile } from "./lockfile.ts";
+import { AUDIT_SLICE_MS, MEANING_PAIR_COS, type NeighborCache, closestPairSteps, finish, finishInSlices } from "./neighbors.ts";
 import { findSecrets } from "./secrets.ts";
 
 // ---------------------------------------------------------------- limits
@@ -895,8 +896,17 @@ function topicFiles(topicsDir: string): string[] {
 
 const cloneNote = (n: Note): Note => ({ ...n, frontExtra: [...n.frontExtra], lessons: n.lessons.map((l) => ({ ...l })) });
 
+function freezeNote(note: Note): Note {
+	for (const lesson of note.lessons) Object.freeze(lesson);
+	Object.freeze(note.lessons);
+	Object.freeze(note.frontExtra);
+	return Object.freeze(note);
+}
+
+type NoteStamp = Pick<fs.BigIntStats, "dev" | "ino" | "size" | "mtimeNs" | "ctimeNs">;
+
 /** Parsed notes kept between reads, by file: a note whose file is unchanged is not read and parsed again. */
-const noteCache = new Map<string, { stamp: string; bytes: number; note: Note }>();
+const noteCache = new Map<string, { stamp: NoteStamp; bytes: number; note: Note }>();
 let noteCacheBytes = 0;
 /** What the parse cache may hold in file bytes; the oldest entries go first, so a long-lived session stays bounded. */
 const NOTE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
@@ -913,59 +923,66 @@ function dropCachedNote(file: string): void {
 	noteCacheBytes -= old.bytes;
 }
 
-/**
- * `parseNote` of a regular file under the same refusals as `readRegularFile`. The file is opened and
- * checked every time; only the read and the parse are skipped, when its identity, size and change times
- * match the cached parse. The caller gets its own copy, so editing it cannot touch the cache.
- */
+/** A cache hit needs only metadata; a miss is opened and checked as in `readRegularFile`. */
 function readNoteCached(file: string, topic: string): Note | undefined {
-	return withRegularFile(file, (fd, st) => {
-		const stamp = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
-		const hit = noteCache.get(file);
-		if (hit?.stamp === stamp) {
-			noteCache.delete(file);
-			noteCache.set(file, hit);
-			return cloneNote(hit.note);
+	const hit = noteCache.get(file);
+	if (hit) {
+		try {
+			const st = fs.lstatSync(file, { bigint: true });
+			const { dev, ino, size, mtimeNs, ctimeNs } = hit.stamp;
+			if (st.isFile() && st.nlink === 1n && st.dev === dev && st.ino === ino && st.size === size && st.mtimeNs === mtimeNs && st.ctimeNs === ctimeNs) {
+				noteCache.delete(file);
+				noteCache.set(file, hit);
+				return hit.note;
+			}
+		} catch {
+			// Fall through to the regular-file reader for the same refusals.
 		}
-		const note = parseNote(fs.readFileSync(fd, "utf8"), topic);
 		dropCachedNote(file);
-		const bytes = Number(st.size);
-		if (Date.now() - Number(st.ctimeNs / 1_000_000n) > NOTE_CACHE_SETTLE_MS && bytes <= NOTE_CACHE_MAX_BYTES / 4) {
-			noteCache.set(file, { stamp, bytes, note });
+	}
+	return withRegularFile(file, (fd, st) => {
+		const note = freezeNote(parseNote(fs.readFileSync(fd, "utf8"), topic));
+		const { dev, ino, size, mtimeNs, ctimeNs } = st;
+		const bytes = Number(size);
+		if (Date.now() - Number(ctimeNs / 1_000_000n) > NOTE_CACHE_SETTLE_MS && bytes <= NOTE_CACHE_MAX_BYTES / 4) {
+			noteCache.set(file, { stamp: { dev, ino, size, mtimeNs, ctimeNs }, bytes, note });
 			noteCacheBytes += bytes;
 			for (const [k, v] of noteCache) {
 				if (noteCacheBytes <= NOTE_CACHE_MAX_BYTES) break;
 				noteCache.delete(k);
 				noteCacheBytes -= v.bytes;
 			}
-			return cloneNote(note);
 		}
 		return note;
 	});
 }
 
-/** Parse the notes in `<dir>/topics` (dir should come from checkDirs/prepareDirs). Unsafe files are skipped. */
-export function readNotes(dir: string, topic?: string): Note[] {
+/** Read frozen notes in `<dir>/topics` (dir should come from checkDirs/prepareDirs). Unsafe files are skipped. */
+export function readNotesShared(dir: string, topic?: string): readonly Note[] {
 	const topicsDir = topicsDirOf(dir);
 	if (!topicsDir) return [];
 	const names = topicFiles(topicsDir);
-	if (!topic) {
+	if (!topic && noteCache.size) {
 		// Notes that are gone from this folder no longer need their parse.
 		const present = new Set(names.map((f) => path.join(topicsDir, f)));
 		const prefix = `${topicsDir}${path.sep}`;
-		for (const k of [...noteCache.keys()]) if (k.startsWith(prefix) && !present.has(k)) dropCachedNote(k);
+		for (const k of noteCache.keys()) if (k.startsWith(prefix) && !present.has(k)) dropCachedNote(k);
 	}
-	return names
+	const notes: Note[] = [];
+	for (const f of names) {
 		// A group name also selects every note in that group directory.
-		.filter((f) => !topic || f === `${topic}.md` || f.startsWith(`${topic}/`))
-		.flatMap((f) => {
-			try {
-				const note = readNoteCached(path.join(topicsDir, f), f.slice(0, -3));
-				return note === undefined ? [] : [note];
-			} catch {
-				return [];
-			}
-		});
+		if (topic && f !== `${topic}.md` && !f.startsWith(`${topic}/`)) continue;
+		try {
+			const note = readNoteCached(path.join(topicsDir, f), f.slice(0, -3));
+			if (note) notes.push(note);
+		} catch {}
+	}
+	return notes;
+}
+
+/** Read caller-owned copies of the notes. */
+export function readNotes(dir: string, topic?: string): Note[] {
+	return readNotesShared(dir, topic).map(cloneNote);
 }
 
 /** Topic list; each note's parse is cached by its mtime and size. */
@@ -1269,7 +1286,7 @@ export async function recordLesson(env: RecordEnv, input: RecordInput): Promise<
 						`A lesson titled "${note.lessons[idx].title}" already exists in "${topic}". Use action "replace" to update it.\n\n${show(topic, note.lessons[idx])}`,
 					);
 				if (!input.force) {
-					const similar = similarLessons(readNotes(dirs.dir), { title, body });
+					const similar = similarLessons(readNotesShared(dirs.dir), { title, body });
 					if (similar.length) throw new Error(similarError(similar));
 				}
 				note.lessons.push({ title, meta: metaLine(env), body });
@@ -1652,30 +1669,54 @@ const cell = (s: string) => cleanLine(s).replace(/\|/g, "\\|");
  * with the number of topics: totals, the most recently updated lessons, then common and project
  * topics as tables sorted by name, so related topics (`herdr`, `herdr-cli`, …) sit together.
  */
-export function renderIndex(notes: Note[]): string {
+export function renderIndex(notes: readonly Note[]): string {
 	const out = [...INDEX_HEADER];
 	if (!notes.length) return [...out, "아직 기록된 교훈이 없다.", ""].join("\n");
-	const lessons = notes.flatMap((n) => n.lessons.map((l, i) => ({ topic: n.topic, l, i, date: lessonDate(l.meta) })));
-	const newest = (n: Note) => n.lessons.map((l) => lessonDate(l.meta)).sort().at(-1) ?? "";
-	out.push(`주제 ${notes.length}개 · 교훈 ${lessons.length}개 · 마지막 기록 ${lessons.map((x) => x.date).sort().at(-1) || "-"}`, "");
-	const recent = lessons
-		.filter((x) => x.date)
-		.sort((a, b) => b.date.localeCompare(a.date) || b.i - a.i || a.topic.localeCompare(b.topic))
-		.slice(0, INDEX_RECENT);
+	type Recent = { topic: string; l: Lesson; i: number; date: string };
+	type TopicRow = { note: Note; newest: string };
+	const recent: Recent[] = [];
+	const common: TopicRow[] = [];
+	const projects: TopicRow[] = [];
+	// Dates have fixed-width ASCII digits and separators, so lexical order is chronological.
+	const compare = (a: Recent, b: Recent) =>
+		a.date === b.date ? b.i - a.i || a.topic.localeCompare(b.topic) : a.date > b.date ? -1 : 1;
+	let count = 0;
+	let latest = "";
+	for (const note of notes) {
+		count += note.lessons.length;
+		let newest = "";
+		for (let i = 0; i < note.lessons.length; i++) {
+			const l = note.lessons[i];
+			const date = lessonDate(l.meta);
+			if (!date) continue;
+			if (date > newest) newest = date;
+			const last = recent[INDEX_RECENT - 1];
+			if (last && date < last.date) continue;
+			const row = { topic: note.topic, l, i, date };
+			if (last && compare(row, last) >= 0) continue;
+			let at = recent.length;
+			while (at > 0 && compare(row, recent[at - 1]) < 0) at--;
+			recent.splice(at, 0, row);
+			if (last) recent.pop();
+		}
+		if (newest > latest) latest = newest;
+		(isProjectTopic(note.topic) ? projects : common).push({ note, newest });
+	}
+	out.push(`주제 ${notes.length}개 · 교훈 ${count}개 · 마지막 기록 ${latest || "-"}`, "");
 	if (recent.length) {
 		out.push("## 최근 기록", "");
 		for (const x of recent) out.push(`- ${x.date} [${x.topic}](topics/${x.topic}.md) › [${cell(x.l.title)}](topics/${x.topic}.md#${headingRef(x.l.title)})`);
 		out.push("");
 	}
-	const table = (name: string, group: Note[]) => {
+	const table = (name: string, group: TopicRow[]) => {
 		if (!group.length) return;
 		out.push(`## ${name} (${group.length})`, "", "| 주제 | 교훈 | 최근 | 설명 |", "| --- | ---: | --- | --- |");
-		for (const n of [...group].sort((a, b) => a.topic.localeCompare(b.topic)))
-			out.push(`| [${n.topic}](topics/${n.topic}.md) | ${n.lessons.length} | ${newest(n) || "-"} | ${cell(n.description)} |`);
+		for (const { note: n, newest } of group.sort((a, b) => a.note.topic.localeCompare(b.note.topic)))
+			out.push(`| [${n.topic}](topics/${n.topic}.md) | ${n.lessons.length} | ${newest || "-"} | ${cell(n.description)} |`);
 		out.push("");
 	};
-	table("공통 주제", notes.filter((n) => !isProjectTopic(n.topic)));
-	table("프로젝트 주제", notes.filter((n) => isProjectTopic(n.topic)));
+	table("공통 주제", common);
+	table("프로젝트 주제", projects);
 	out.push("지운 교훈은 `archive/`에 남는다.", "");
 	return out.join("\n");
 }
@@ -1698,7 +1739,7 @@ export async function updateIndex(dirs: Dirs): Promise<IndexResult> {
 }
 
 /** The permission bits the notes in the index share: the index shows their titles and descriptions, so it is never wider than any of them. */
-function indexMode(topics: string, notes: Note[]): number {
+function indexMode(topics: string, notes: readonly Note[]): number {
 	let mode = 0o666;
 	for (const note of notes) {
 		try {
@@ -1714,7 +1755,7 @@ function indexMode(topics: string, notes: Note[]): number {
 async function writeIndex(dirs: Dirs): Promise<IndexResult> {
 	const file = path.join(dirs.dir, INDEX_FILE);
 	const written = await withLock(file, async () => {
-		const notes = readNotes(dirs.dir);
+		const notes = readNotesShared(dirs.dir);
 		const content = renderIndex(notes);
 		const current = readRegularFile(file);
 		const mode = indexMode(dirs.topics, notes);
@@ -1918,17 +1959,51 @@ export function titleSimilarity(a: string, b: string): number {
 	return dice(bigrams(a), bigrams(b));
 }
 
-const KO_PARTICLE = /(?:으로|에서|에게|까지|부터|처럼|보다|이나|은|는|이|가|을|를|에|의|로|와|과|도|만)$/;
+const HANGUL_START = 0xac00;
+// Each final syllable stores an optional single-syllable ending and the lead of its longer ending.
+const koEndings = new Uint16Array(0xd7a4 - HANGUL_START);
+for (const p of "은는이가을를에의로와과도만") koEndings[p.charCodeAt(0) - HANGUL_START] = 1;
+for (const p of ["으로", "에서", "에게", "까지", "부터", "처럼", "보다", "이나"])
+	koEndings[p.charCodeAt(1) - HANGUL_START] |= (p.charCodeAt(0) - HANGUL_START + 1) << 1;
 
 /**
  * Words that describe what a lesson is about: Latin words and identifiers of 3+ characters (paths and
  * dotted names split at `/` and `.`), and Korean words of 2+ syllables without one trailing particle.
  */
 export function lessonTokens(text: string): Set<string> {
-	const out = new Set<string>();
-	for (const w of text.toLowerCase().match(/[a-z0-9_][a-z0-9_-]{2,}|[가-힣]{2,}/g) ?? [])
-		out.add(w.length > 2 && /^[가-힣]/.test(w) ? w.replace(KO_PARTICLE, "") : w);
-	return out;
+	const words = text.toLowerCase().match(/[a-z0-9_][a-z0-9_-]{2,}|[가-힣]{2,}/g) ?? [];
+	for (let i = 0; i < words.length; i++) {
+		const w = words[i];
+		if (w.length <= 2 || w.charCodeAt(0) < HANGUL_START) continue;
+		const end = koEndings[w.charCodeAt(w.length - 1) - HANGUL_START];
+		if (!end) continue;
+		const strip = (end >>> 1) === w.charCodeAt(w.length - 2) - HANGUL_START + 1 ? 2 : end & 1;
+		if (strip) words[i] = w.slice(0, -strip);
+	}
+	return new Set(words);
+}
+
+type LessonText = Pick<Lesson, "title" | "body">;
+type LessonWords = { tokens: Set<string>; title: Set<string> };
+const lessonWordMemo = new WeakMap<LessonText, LessonWords>();
+
+function wordsOf(lesson: LessonText): LessonWords {
+	const frozen = Object.isFrozen(lesson);
+	const hit = frozen ? lessonWordMemo.get(lesson) : undefined;
+	if (hit) return hit;
+	const words = { tokens: lessonTokens(`${lesson.title}\n${lesson.body}`), title: bigrams(lesson.title) };
+	if (frozen) lessonWordMemo.set(lesson, words);
+	return words;
+}
+
+const wordWeight = (n: number, df: number) => (Math.log((n + 1) / (df + 1)) + 1) ** 2;
+
+function wordDot(a: Set<string>, b: Set<string>, weights: ReadonlyMap<string, number>): number {
+	const small = a.size <= b.size ? a : b;
+	const large = small === a ? b : a;
+	let dot = 0;
+	for (const t of small) if (large.has(t)) dot += weights.get(t)!;
+	return dot;
 }
 
 /**
@@ -1941,27 +2016,37 @@ export class SimilarityModel {
 	private readonly norms: number[];
 	private readonly titles: Set<string>[];
 
-	constructor(lessons: { title: string; body: string }[], parts?: { tokens: Set<string>[]; titles: Set<string>[] }) {
-		this.tokens = parts?.tokens ?? lessons.map((l) => lessonTokens(`${l.title}\n${l.body}`));
+	constructor(lessons: readonly LessonText[], parts?: { tokens: Set<string>[]; titles: Set<string>[] }) {
+		if (parts) {
+			this.tokens = parts.tokens;
+			this.titles = parts.titles;
+		} else {
+			this.tokens = [];
+			this.titles = [];
+			for (const lesson of lessons) {
+				const words = wordsOf(lesson);
+				this.tokens.push(words.tokens);
+				this.titles.push(words.title);
+			}
+		}
 		const df = new Map<string, number>();
 		for (const set of this.tokens) for (const t of set) df.set(t, (df.get(t) ?? 0) + 1);
-		const n = lessons.length;
-		for (const [t, d] of df) this.weights.set(t, (Math.log((n + 1) / (d + 1)) + 1) ** 2);
+		for (const [t, d] of df) this.weights.set(t, wordWeight(lessons.length, d));
 		this.norms = this.tokens.map((set) => {
 			let sum = 0;
 			for (const t of set) sum += this.weights.get(t)!;
 			return Math.sqrt(sum);
 		});
-		this.titles = parts?.titles ?? lessons.map((l) => bigrams(l.title));
 	}
 
 	/** `new SimilarityModel(lessons)`, yielding every few lessons while their words are read, so a caller can give the event loop a turn. */
-	static *build(lessons: { title: string; body: string }[]): Generator<void, SimilarityModel, void> {
+	static *build(lessons: readonly LessonText[]): Generator<void, SimilarityModel, void> {
 		const tokens: Set<string>[] = [];
 		const titles: Set<string>[] = [];
 		for (let i = 0; i < lessons.length; i++) {
-			tokens.push(lessonTokens(`${lessons[i].title}\n${lessons[i].body}`));
-			titles.push(bigrams(lessons[i].title));
+			const words = wordsOf(lessons[i]);
+			tokens.push(words.tokens);
+			titles.push(words.title);
 			if (i % 128 === 127) yield;
 		}
 		return new SimilarityModel(lessons, { tokens, titles });
@@ -1969,17 +2054,14 @@ export class SimilarityModel {
 
 	/** Word score of lessons `i` and `j`, from 0 (nothing shared) to 1. */
 	score(i: number, j: number): number {
-		const [small, large] = this.tokens[i].size <= this.tokens[j].size ? [this.tokens[i], this.tokens[j]] : [this.tokens[j], this.tokens[i]];
-		let dot = 0;
-		for (const t of small) if (large.has(t)) dot += this.weights.get(t)!;
+		const dot = wordDot(this.tokens[i], this.tokens[j], this.weights);
 		const norm = this.norms[i] * this.norms[j];
 		return norm ? dot / norm : 0;
 	}
 
 	/**
 	 * Every pair `i < j` (in order of `i`, then `j`) whose word score is at least `floor`, with the same
-	 * score `score(i, j)` gives. Pairs sharing no word are never looked at: the words of every lesson
-	 * are indexed and only pairs that meet in a word's list get a sum, which is then rechecked exactly.
+	 * score `score(i, j)` gives. A positive floor needs at least one shared word.
 	 * A generator that yields after each lesson, so a caller can give the event loop a turn.
 	 */
 	*scoredPairs(floor: number): Generator<void, { i: number; j: number; score: number }[], void> {
@@ -2017,21 +2099,35 @@ export class SimilarityModel {
 			if (i % 256 === 255) yield;
 		}
 		// `seen[id]`: lessons of the word's list already handled as `i`, so the list from there on holds the `j` after `i`.
-		const seen = new Int32Array(lists.length);
+		const postings = lists.map((list) => Int32Array.from(list));
+		const seen = new Int32Array(postings.length);
+		const marks = new Int32Array(postings.length);
 		const sum = new Float64Array(n);
+		const norms = this.norms;
+		const safeFloor = floor - 1e-9;
 		for (let i = 0; i < n; i++) {
-			for (const id of rows[i]) {
-				const list = lists[id];
+			const row = rows[i];
+			const mark = i + 1;
+			for (const id of row) {
+				marks[id] = mark;
+				const list = postings[id];
 				const w = weight[id];
 				for (let k = ++seen[id]; k < list.length; k++) sum[list[k]] += w;
 			}
+			const normI = norms[i];
 			for (let j = i + 1; j < n; j++) {
-				const dot = sum[j];
-				if (dot === 0) continue;
+				let dot = sum[j];
+				if (!dot) continue;
 				sum[j] = 0;
-				// The sum above adds in another order than `score`: a margin keeps rounding from dropping a pair.
-				if (dot / (this.norms[i] * this.norms[j]) < floor - 1e-9) continue;
-				const score = this.score(i, j);
+				const norm = normI * norms[j];
+				if (dot < safeFloor * norm) continue;
+				// The first sum is in i's order; score uses j's order only when j is smaller.
+				const other = rows[j];
+				if (other.length < row.length) {
+					dot = 0;
+					for (const id of other) if (marks[id] === mark) dot += weight[id];
+				}
+				const score = dot / norm;
 				if (score >= floor) out.push({ i, j, score });
 			}
 			yield;
@@ -2039,12 +2135,15 @@ export class SimilarityModel {
 		return out;
 	}
 
+	/** Whether an already computed word score makes the pair similar. */
+	isSimilar(i: number, j: number, score: number, min = SIMILAR_SCORE): boolean {
+		return score >= min || (score >= SIMILAR_WEAK_SCORE && dice(this.titles[i], this.titles[j]) >= SIMILAR_TITLE);
+	}
+
 	/** The word score when lessons `i` and `j` are similar, otherwise undefined. */
 	similar(i: number, j: number, min = SIMILAR_SCORE): number | undefined {
-		const s = this.score(i, j);
-		if (s >= min) return s;
-		if (s >= SIMILAR_WEAK_SCORE && dice(this.titles[i], this.titles[j]) >= SIMILAR_TITLE) return s;
-		return undefined;
+		const score = this.score(i, j);
+		return this.isSimilar(i, j, score, min) ? score : undefined;
 	}
 }
 
@@ -2054,16 +2153,219 @@ export interface SimilarLesson {
 	score: number;
 }
 
+type WordEntry = {
+	lesson: Lesson;
+	title?: Set<string>;
+	postings: WordPosting[];
+	rows: WordRow[];
+	count: number;
+	dot: number;
+	shared: number;
+};
+type WordPosting = { token: string; entries?: WordEntry[]; df: number; n: number; weight: number; draft: number; draftWeight: number; hit: number };
+type WordRow = { note: WordNote; entry: WordEntry; at: number };
+type WordNote = { note: Note; frozen: boolean; order: number[]; rows: WordRow[]; count: number };
+
+/** The add check keeps only the most recent corpus; repeat occurrences still count toward df. */
+class LessonWordIndex {
+	private notes = new Map<Note, WordNote>();
+	private readonly entries = new Map<Lesson, WordEntry>();
+	private readonly postings = new Map<string, WordPosting>();
+	private size = 0;
+	private draft = 0;
+	private candidate = 0;
+
+	private setCount(note: WordNote, count: number, removed: Set<WordPosting>, prime?: Set<string>): void {
+		const delta = count - note.count;
+		if (!delta) return;
+		if (!note.count) {
+			const lessons = note.note.lessons;
+			for (let at = 0; at < lessons.length; at++) {
+				const lesson = lessons[at];
+				let entry = this.entries.get(lesson);
+				if (entry) {
+					entry.count += count;
+					for (const posting of entry.postings) {
+						posting.df += count;
+						posting.n = 0;
+					}
+				} else {
+					const memo = Object.isFrozen(lesson) ? lessonWordMemo.get(lesson) : undefined;
+					const postings: WordPosting[] = [];
+					const inserted: WordEntry = { lesson, title: memo?.title, postings, rows: [], count, dot: 0, shared: 0 };
+					for (const t of memo?.tokens ?? lessonTokens(`${lesson.title}\n${lesson.body}`)) {
+						let posting = this.postings.get(t);
+						if (posting) {
+							posting.entries?.push(inserted);
+							posting.df += count;
+							posting.n = 0;
+						} else {
+							posting = { token: t, entries: prime?.has(t) ? [inserted] : undefined, df: count, n: 0, weight: 0, draft: 0, draftWeight: 0, hit: 0 };
+							this.postings.set(t, posting);
+						}
+						postings.push(posting);
+					}
+					entry = inserted;
+					this.entries.set(lesson, entry);
+				}
+				const row = { note, entry, at };
+				note.rows.push(row);
+				entry.rows.push(row);
+			}
+		} else {
+			for (const row of note.rows) {
+				const { entry } = row;
+				entry.count += delta;
+				if (!count) entry.rows.splice(entry.rows.indexOf(row), 1);
+				if (!entry.count) this.entries.delete(entry.lesson);
+				for (const posting of entry.postings) {
+					posting.df += delta;
+					posting.n = 0;
+					if (!posting.df) this.postings.delete(posting.token);
+					else if (!entry.count && posting.entries) removed.add(posting);
+				}
+			}
+		}
+		note.count = count;
+	}
+
+	update(notes: readonly Note[], draftTokens: Set<string>): void {
+		const next = new Map<Note, WordNote>();
+		let size = 0;
+		let retained = 0;
+		for (let i = 0; i < notes.length; i++) {
+			const note = notes[i];
+			let item = next.get(note);
+			if (!item) {
+				const old = this.notes.get(note);
+				if (old?.frozen) {
+					item = old;
+					item.order.length = 0;
+				} else {
+					const frozen = Object.isFrozen(note) && Object.isFrozen(note.lessons) && note.lessons.every(Object.isFrozen);
+					item = { note, frozen, order: [], rows: [], count: 0 };
+				}
+				next.set(note, item);
+			}
+			if (item.order.length < item.count) retained += note.lessons.length;
+			item.order.push(i);
+			size += note.lessons.length;
+		}
+		const removed = new Set<WordPosting>();
+		const rebuild = retained * 2 < Math.max(this.size, size);
+		if (rebuild) {
+			this.entries.clear();
+			this.postings.clear();
+			for (const item of next.values()) {
+				item.rows.length = 0;
+				item.count = 0;
+			}
+		} else {
+			for (const [note, item] of this.notes) if (next.get(note) !== item) this.setCount(item, 0, removed);
+		}
+		// A rebuild can populate this draft's lists while it counts df, without a second scan.
+		for (const item of next.values()) this.setCount(item, item.order.length, removed, rebuild ? draftTokens : undefined);
+		// Compact affected postings once, not once per removed lesson.
+		for (const posting of removed) if (posting.df) posting.entries = posting.entries!.filter((entry) => entry.count);
+		this.notes = next;
+		this.size = size;
+	}
+
+	find(words: LessonWords, limit: number): SimilarLesson[] {
+		const n = this.size + 1;
+		const stamp = ++this.draft;
+		const inDraft: WordPosting[] = [];
+		let draftSum = 0;
+		let remaining = 0;
+		for (const t of words.tokens) {
+			const posting = this.postings.get(t);
+			const w = wordWeight(n, (posting?.df ?? 0) + 1);
+			draftSum += w;
+			if (posting) {
+				posting.draft = stamp;
+				posting.draftWeight = w;
+				inDraft.push(posting);
+				remaining += w;
+			}
+		}
+		const draftNorm = Math.sqrt(draftSum);
+		const cutoff = (SIMILAR_WEAK_SCORE - 1e-9) * draftNorm;
+		const minRemaining = cutoff * cutoff;
+		const ordered = inDraft.slice().sort((a, b) => b.draftWeight - a.draftWeight);
+		let prefix = 0;
+		let load = false;
+		// The suffix alone cannot meet the floor once its norm is below the cutoff.
+		while (prefix < ordered.length && remaining >= minRemaining) {
+			const p = ordered[prefix++];
+			remaining -= p.draftWeight;
+			if (!p.entries) {
+				p.entries = [];
+				p.hit = -stamp;
+				load = true;
+			}
+		}
+		// Materialize each word's reverse list only when it first participates in a draft prefix.
+		if (load) {
+			for (const entry of this.entries.values())
+				for (const p of entry.postings) if (p.hit === -stamp) p.entries!.push(entry);
+		}
+		const candidates: WordEntry[] = [];
+		for (let i = 0; i < prefix; i++) {
+			const p = ordered[i];
+			const w = p.draftWeight;
+			for (const entry of p.entries!) {
+				if (!entry.dot) candidates.push(entry);
+				entry.dot += w;
+				entry.shared++;
+			}
+		}
+		remaining = Math.max(0, remaining);
+		const matches: { row: WordRow; order: number; score: number }[] = [];
+		for (const entry of candidates) {
+			const normFloor = Math.sqrt(entry.dot + (entry.postings.length - entry.shared));
+			const upper = entry.dot + remaining;
+			entry.dot = entry.shared = 0;
+			if (upper < cutoff * normFloor) continue;
+			// Norm uses the lesson's original order; the dot uses the smaller token set's order.
+			const draftFirst = words.tokens.size < entry.postings.length;
+			const hit = draftFirst ? ++this.candidate : 0;
+			let sum = 0;
+			let dot = 0;
+			for (const p of entry.postings) {
+				if (p.draft === stamp) {
+					sum += p.draftWeight;
+					if (draftFirst) p.hit = hit;
+					else dot += p.draftWeight;
+				} else {
+					if (p.n !== n) {
+						p.n = n;
+						p.weight = wordWeight(n, p.df);
+					}
+					sum += p.weight;
+				}
+			}
+			const norm = Math.sqrt(sum);
+			if (upper < cutoff * norm) continue;
+			if (draftFirst) for (const p of inDraft) if (p.hit === hit) dot += p.draftWeight;
+			const score = dot / (norm * draftNorm);
+			if (score < SIMILAR_SCORE && (score < SIMILAR_WEAK_SCORE ||
+				dice(entry.title ??= bigrams(entry.lesson.title), words.title) < SIMILAR_TITLE)) continue;
+			for (const row of entry.rows) for (const order of row.note.order) matches.push({ row, order, score });
+		}
+		return matches
+			.sort((a, b) => b.score - a.score || a.order - b.order || a.row.at - b.row.at)
+			.slice(0, limit)
+			.map(({ row, score }) => ({ topic: row.note.note.topic, lesson: row.entry.lesson, score }));
+	}
+}
+
+const addWordIndex = new LessonWordIndex();
+
 /** Lessons in `notes` similar to a new lesson, most similar first. */
-export function similarLessons(notes: Note[], draft: { title: string; body: string }, limit = SIMILAR_SHOWN): SimilarLesson[] {
-	const all = notes.flatMap((n) => n.lessons.map((lesson) => ({ topic: n.topic, lesson })));
-	const model = new SimilarityModel([...all.map((x) => x.lesson), draft]);
-	const out: SimilarLesson[] = [];
-	all.forEach((x, i) => {
-		const score = model.similar(i, all.length);
-		if (score !== undefined) out.push({ ...x, score });
-	});
-	return out.sort((p, q) => q.score - p.score).slice(0, limit);
+export function similarLessons(notes: readonly Note[], draft: LessonText, limit = SIMILAR_SHOWN): SimilarLesson[] {
+	const words = wordsOf(draft);
+	addWordIndex.update(notes, words.tokens);
+	return addWordIndex.find(words, limit);
 }
 
 // ---------------------------------------------------------------- tidy
@@ -2211,7 +2513,7 @@ export interface AuditOptions {
 	words?: WordPairCache;
 }
 
-/** Word pairs of one set of lessons, see `AuditOptions.words`. */
+/** Word pairs of one set of lessons, see `AuditOptions.words`. Mutable lessons must stay unchanged while sharing this cache. */
 export class WordPairCache {
 	/** @internal */ lessons: Lesson[] = [];
 	/** @internal */ floor = Infinity;
@@ -2219,262 +2521,7 @@ export class WordPairCache {
 	/** @internal */ pairs: { i: number; j: number; score: number }[] = [];
 }
 
-/**
- * Cosine at which two lessons that are each other's closest lesson count as similar. Measured on two
- * vaults (1,041 and 624 lessons): related lessons of one topic often reach 0.86-0.9, lessons merged away
- * by hand were 0.82-0.99 from their partner, and the closest partner by cosine was the merged one for
- * 43 of 47. At 0.88 with the closest-pair condition about 35 pairs per vault were found, including
- * same-rule pairs that share few words, and none of the pairs a tidy had flagged by words and kept.
- */
-export const MEANING_PAIR_COS = 0.88;
-
-type MeaningPair = { i: number; j: number; cos: number };
-
-/** What `closestPairs` keeps between calls: the unit vectors and each one's closest partner. */
-export class NeighborCache {
-	/** @internal */ state?: { dim: number; unit: Float32Array; hashes: string[]; bestJ: Int32Array; bestCos: Float64Array };
-}
-
-/**
- * Dot product of two rows of `u`, summed in index order. Every comparison in this file sums in this
- * order (the tiled kernel below too, one chain per pair), so a pair has one value however it was reached.
- */
-function rowDot(u: Float32Array, a: number, b: number, d: number): number {
-	let s = 0;
-	for (let k = 0; k < d; k++) s += u[a + k] * u[b + k];
-	return s;
-}
-
-/** The four dot products of rows `a0`, `a1` with rows `b0`, `b1`: each is `rowDot` of its pair, with the row loads shared. */
-function dot2x2(u: Float32Array, a0: number, a1: number, b0: number, b1: number, d: number, out: Float64Array): void {
-	let s00 = 0, s01 = 0, s10 = 0, s11 = 0;
-	for (let k = 0; k < d; k++) {
-		const x0 = u[a0 + k], x1 = u[a1 + k], y0 = u[b0 + k], y1 = u[b1 + k];
-		s00 += x0 * y0;
-		s01 += x0 * y1;
-		s10 += x1 * y0;
-		s11 += x1 * y1;
-	}
-	out[0] = s00;
-	out[1] = s01;
-	out[2] = s10;
-	out[3] = s11;
-}
-
-/** Two hashes of a row's float bits, as a map key; equal keys are confirmed by comparing the rows. */
-function rowHash(u: Float32Array, a: number, d: number): string {
-	const bits = new Uint32Array(u.buffer, u.byteOffset + a * 4, d);
-	let h1 = 0x811c9dc5, h2 = 0x9e3779b9;
-	for (let k = 0; k < d; k++) {
-		h1 = Math.imul(h1 ^ bits[k], 16777619);
-		h2 = Math.imul(h2 + bits[k], 0x85ebca6b) ^ (h2 >>> 13);
-	}
-	return `${h1 >>> 0}:${h2 >>> 0}`;
-}
-
-function sameRow(x: Float32Array, a: number, y: Float32Array, b: number, d: number): boolean {
-	for (let k = 0; k < d; k++) if (x[a + k] !== y[b + k]) return false;
-	return true;
-}
-
-/**
- * The closest other vector of each vector: the highest cosine, the lowest index when several are equal.
- * Yields now and then so a caller can give the event loop a turn. With a `cache` from an earlier call, only
- * vectors that are new since then are compared with all the others (and the few whose closest vector went away).
- */
-function* closestSteps(vectors: ArrayLike<number>[], cache?: NeighborCache): Generator<void, { bestJ: Int32Array; bestCos: Float64Array }, void> {
-	const n = vectors.length;
-	const bestJ = new Int32Array(n).fill(-1);
-	const bestCos = new Float64Array(n).fill(-Infinity);
-	if (!n) return { bestJ, bestCos };
-	const d = vectors[0].length;
-	if (vectors.some((v) => v.length !== d)) {
-		// Vectors of unequal length are compared over the shorter one's length.
-		const unit = vectors.map((v) => {
-			let s = 0;
-			for (let k = 0; k < v.length; k++) s += v[k] * v[k];
-			const norm = Math.sqrt(s) || 1;
-			return Float32Array.from(v, (x) => x / norm);
-		});
-		for (let i = 0; i < n; i++) {
-			for (let j = i + 1; j < n; j++) {
-				const a = unit[i];
-				const b = unit[j];
-				const len = Math.min(a.length, b.length);
-				let dot = 0;
-				for (let k = 0; k < len; k++) dot += a[k] * b[k];
-				if (dot > bestCos[i]) (bestJ[i] = j), (bestCos[i] = dot);
-				if (dot > bestCos[j]) (bestJ[j] = i), (bestCos[j] = dot);
-			}
-			yield;
-		}
-		if (cache) cache.state = undefined;
-		return { bestJ, bestCos };
-	}
-	const unit = new Float32Array(n * d);
-	for (let i = 0; i < n; i++) {
-		const v = vectors[i];
-		let s = 0;
-		for (let k = 0; k < d; k++) s += v[k] * v[k];
-		const norm = Math.sqrt(s) || 1;
-		for (let k = 0; k < d; k++) unit[i * d + k] = v[k] / norm;
-		if (i % 256 === 255) yield;
-	}
-	const hashes: string[] = [];
-	if (cache)
-		for (let i = 0; i < n; i++) {
-			hashes.push(rowHash(unit, i * d, d));
-			if (i % 512 === 511) yield;
-		}
-	const save = () => {
-		if (cache) cache.state = { dim: d, unit, hashes, bestJ, bestCos };
-	};
-	const full = function* (): Generator<void, void, void> {
-		const consider = (i: number, j: number, dot: number) => {
-			if (dot > bestCos[i] || (dot === bestCos[i] && j < bestJ[i])) (bestJ[i] = j), (bestCos[i] = dot);
-			if (dot > bestCos[j] || (dot === bestCos[j] && i < bestJ[j])) (bestJ[j] = i), (bestCos[j] = dot);
-		};
-		// Tiles of rows, so the rows of a tile stay in the processor's cache while the other tile passes by.
-		const T = 32;
-		const out = new Float64Array(4);
-		for (let i0 = 0; i0 < n; i0 += T) {
-			const i1 = Math.min(i0 + T, n);
-			for (let j0 = i0; j0 < n; j0 += T) {
-				const j1 = Math.min(j0 + T, n);
-				if (j0 === i0) {
-					for (let i = i0; i < i1; i++) for (let j = i + 1; j < j1; j++) consider(i, j, rowDot(unit, i * d, j * d, d));
-				} else {
-					let i = i0;
-					for (; i + 1 < i1; i += 2) {
-						let j = j0;
-						for (; j + 1 < j1; j += 2) {
-							dot2x2(unit, i * d, (i + 1) * d, j * d, (j + 1) * d, d, out);
-							consider(i, j, out[0]);
-							consider(i, j + 1, out[1]);
-							consider(i + 1, j, out[2]);
-							consider(i + 1, j + 1, out[3]);
-						}
-						for (; j < j1; j++) {
-							consider(i, j, rowDot(unit, i * d, j * d, d));
-							consider(i + 1, j, rowDot(unit, (i + 1) * d, j * d, d));
-						}
-					}
-					for (; i < i1; i++) for (let j = j0; j < j1; j++) consider(i, j, rowDot(unit, i * d, j * d, d));
-				}
-				yield;
-			}
-		}
-	};
-	const prev = cache?.state;
-	// Rows equal to a row of the earlier call, if their order is unchanged (a moved lesson could change which of equal cosines wins).
-	let match: Int32Array | undefined;
-	let changed = n;
-	if (prev && prev.dim === d && prev.hashes.length) {
-		const old = new Map<string, number[]>();
-		prev.hashes.forEach((h, o) => old.set(h, [...(old.get(h) ?? []), o]));
-		const m = new Int32Array(n).fill(-1);
-		let last = -1;
-		let ordered = true;
-		changed = 0;
-		for (let r = 0; r < n; r++) {
-			const q = old.get(hashes[r]);
-			const at = q?.findIndex((o) => sameRow(prev.unit, o * d, unit, r * d, d)) ?? -1;
-			if (q && at >= 0) {
-				m[r] = q.splice(at, 1)[0];
-				if (m[r] < last) ordered = false;
-				last = m[r];
-			} else changed++;
-		}
-		if (ordered && changed <= n / 4) match = m;
-	}
-	if (!match || !prev) {
-		yield* full();
-		save();
-		return { bestJ, bestCos };
-	}
-	const fresh = new Int32Array(prev.hashes.length).fill(-1);
-	const isNew: number[] = [];
-	const dirty: number[] = [];
-	for (let r = 0; r < n; r++) if (match[r] >= 0) fresh[match[r]] = r;
-	for (let r = 0; r < n; r++) {
-		if (match[r] < 0) isNew.push(r);
-		else {
-			const pj = prev.bestJ[match[r]];
-			if (pj < 0) continue;
-			if (fresh[pj] >= 0) (bestJ[r] = fresh[pj]), (bestCos[r] = prev.bestCos[match[r]]);
-			else dirty.push(r);
-		}
-	}
-	const redo = new Uint8Array(n);
-	for (const r of isNew) redo[r] = 1;
-	for (const r of dirty) redo[r] = 1;
-	for (const k of isNew) {
-		for (let i = 0; i < n; i++) {
-			if (i === k) continue;
-			const dot = rowDot(unit, k * d, i * d, d);
-			if (dot > bestCos[k]) (bestJ[k] = i), (bestCos[k] = dot);
-			// A row that is not recomputed below takes the new vector if it is closer (or as close, with the lower index).
-			if (!redo[i] && (dot > bestCos[i] || (dot === bestCos[i] && k < bestJ[i]))) (bestJ[i] = k), (bestCos[i] = dot);
-		}
-		yield;
-	}
-	for (const r of dirty) {
-		for (let i = 0; i < n; i++) {
-			if (i === r) continue;
-			const dot = rowDot(unit, r * d, i * d, d);
-			if (dot > bestCos[r]) (bestJ[r] = i), (bestCos[r] = dot);
-		}
-		yield;
-	}
-	save();
-	return { bestJ, bestCos };
-}
-
-function* closestPairSteps(vectors: ArrayLike<number>[], min: number, cache?: NeighborCache): Generator<void, MeaningPair[], void> {
-	const { bestJ, bestCos } = yield* closestSteps(vectors, cache);
-	const out: MeaningPair[] = [];
-	for (let i = 0; i < vectors.length; i++) {
-		const j = bestJ[i];
-		if (j > i && bestJ[j] === i && bestCos[i] >= min) out.push({ i, j, cos: bestCos[i] });
-	}
-	return out;
-}
-
-/** Run a generator to its end. */
-function finish<T>(g: Generator<void, T, void>): T {
-	for (;;) {
-		const r = g.next();
-		if (r.done) return r.value;
-	}
-}
-
-/** Run a generator to its end, giving the event loop a turn whenever it has worked for `sliceMs`. */
-async function finishInSlices<T>(g: Generator<void, T, void>, sliceMs: number): Promise<T> {
-	let since = performance.now();
-	for (;;) {
-		const r = g.next();
-		if (r.done) return r.value;
-		if (performance.now() - since >= sliceMs) {
-			await new Promise<void>((resolve) => setImmediate(resolve));
-			since = performance.now();
-		}
-	}
-}
-
-/** The most one stretch of similarity work may run before the event loop gets a turn. */
-export const AUDIT_SLICE_MS = 8;
-
-/** Pairs (i < j) whose lessons are each other's closest by cosine, at or above `min`. */
-export function closestPairs(vectors: ArrayLike<number>[], min = MEANING_PAIR_COS, cache?: NeighborCache): MeaningPair[] {
-	return finish(closestPairSteps(vectors, min, cache));
-}
-
-/** `closestPairs` that gives the event loop a turn every few milliseconds instead of holding it for the whole comparison. */
-export function closestPairsAsync(vectors: ArrayLike<number>[], min = MEANING_PAIR_COS, cache?: NeighborCache, sliceMs = AUDIT_SLICE_MS): Promise<MeaningPair[]> {
-	return finishInSlices(closestPairSteps(vectors, min, cache), sliceMs);
-}
-
-function* auditSteps(notes: Note[], now: Date, opts: AuditOptions): Generator<void, Finding[], void> {
+function* auditSteps(notes: readonly Note[], now: Date, opts: AuditOptions): Generator<void, Finding[], void> {
 	const out: Finding[] = [];
 	for (const n of notes) {
 		const bytes = Buffer.byteLength(serializeNote(n));
@@ -2496,31 +2543,31 @@ function* auditSteps(notes: Note[], now: Date, opts: AuditOptions): Generator<vo
 		if (shared) Object.assign(shared, { lessons: all.map((x) => x.lesson), floor, model, pairs: candidates });
 	}
 	const byWords: { i: number; j: number; score: number }[] = [];
-	for (const [at, { i, j }] of candidates.entries()) {
-		const score = model.similar(i, j, opts.score);
-		if (score !== undefined) byWords.push({ i, j, score });
+	for (const [at, pair] of candidates.entries()) {
+		if (model.isSimilar(pair.i, pair.j, pair.score, opts.score)) byWords.push(pair);
 		if (at % 2048 === 2047) yield;
 	}
 	yield;
 	const byMeaning = opts.meaningPairs ?? (opts.vectors?.length === all.length ? yield* closestPairSteps(opts.vectors, MEANING_PAIR_COS, opts.neighbors) : []);
 	const meaning = new Map(byMeaning.map((p) => [`${p.i},${p.j}`, p.cos]));
+	const wordScores = new Map(byWords.map((p) => [`${p.i},${p.j}`, p.score]));
 	const finding = (i: number, j: number): Finding => {
 		const [a, b] = [all[i], all[j]];
-		const cos = meaning.get(`${i},${j}`);
+		const key = `${i},${j}`;
+		const cos = meaning.get(key);
 		return {
 			kind: "similar",
 			a: { topic: a.topic, title: a.lesson.title },
 			b: { topic: b.topic, title: b.lesson.title },
-			score: model.score(i, j),
+			score: wordScores.get(key) ?? model.score(i, j),
 			rev: pairRev(a, b),
 			...(cos === undefined ? {} : { meaning: cos }),
 		};
 	};
 	// Pairs found both ways first, then pairs found one way, alternating so neither crowds out the other.
-	const wordKeys = new Set(byWords.map((p) => `${p.i},${p.j}`));
 	const both = byWords.filter((p) => meaning.has(`${p.i},${p.j}`));
 	const wordsOnly = byWords.filter((p) => !meaning.has(`${p.i},${p.j}`)).sort((p, q) => q.score - p.score);
-	const meaningOnly = byMeaning.filter((p) => !wordKeys.has(`${p.i},${p.j}`)).sort((p, q) => q.cos - p.cos);
+	const meaningOnly = byMeaning.filter((p) => !wordScores.has(`${p.i},${p.j}`)).sort((p, q) => q.cos - p.cos);
 	const ordered: { i: number; j: number }[] = both.sort((p, q) => q.score - p.score);
 	for (let k = 0; k < Math.max(wordsOnly.length, meaningOnly.length); k++)
 		for (const p of [wordsOnly[k], meaningOnly[k]]) if (p) ordered.push(p);
@@ -2546,12 +2593,12 @@ function* auditSteps(notes: Note[], now: Date, opts: AuditOptions): Generator<vo
 	return out;
 }
 
-export function auditLessons(notes: Note[], now = new Date(), opts: AuditOptions = {}): Finding[] {
+export function auditLessons(notes: readonly Note[], now = new Date(), opts: AuditOptions = {}): Finding[] {
 	return finish(auditSteps(notes, now, opts));
 }
 
 /** `auditLessons` that gives the event loop a turn every few milliseconds, for a session that keeps answering while it works. Same result. */
-export function auditLessonsAsync(notes: Note[], now = new Date(), opts: AuditOptions = {}, sliceMs = AUDIT_SLICE_MS): Promise<Finding[]> {
+export function auditLessonsAsync(notes: readonly Note[], now = new Date(), opts: AuditOptions = {}, sliceMs = AUDIT_SLICE_MS): Promise<Finding[]> {
 	return finishInSlices(auditSteps(notes, now, opts), sliceMs);
 }
 
@@ -2624,7 +2671,7 @@ export function tidyDue(state: TidyState | undefined, now = new Date()): boolean
  * pair (it ran without embedding vectors, or with a smaller limit) keeps it reviewed this way, so the
  * pair does not come back as new when a later run finds it again.
  */
-export function stillReviewed(notes: Note[], reviewed: readonly string[]): string[] {
+export function stillReviewed(notes: readonly Note[], reviewed: readonly string[]): string[] {
 	const lessons = new Map<string, { topic: string; lesson: Lesson }>();
 	for (const n of notes) for (const l of n.lessons) lessons.set(refKey({ topic: n.topic, title: l.title }), { topic: n.topic, lesson: l });
 	return reviewed.filter((key) => {
@@ -2851,7 +2898,7 @@ export function newestNoteMtime(dir: string): number {
 }
 
 /** Host names in the lessons' meta lines, most lessons first. */
-export function knownHosts(notes: Note[]): string[] {
+export function knownHosts(notes: readonly Note[]): string[] {
 	const count = new Map<string, number>();
 	for (const n of notes)
 		for (const l of n.lessons) {
@@ -2951,6 +2998,22 @@ export function searchLessons(dir: string, q: { query: string; topic?: unknown; 
 	return searchLessonsDetail(dir, q).text;
 }
 
+type SearchText = { hay: string; title: string };
+const noteSearchMemo = new WeakMap<Note, SearchText[]>();
+
+function searchTextOf(note: Note): SearchText[] {
+	const frozen = Object.isFrozen(note);
+	const hit = frozen ? noteSearchMemo.get(note) : undefined;
+	if (hit) return hit;
+	const head = `${note.topic}\n${note.description}`.toLowerCase();
+	const text = note.lessons.map((l) => ({
+		hay: `${head}\n${l.title}\n${l.meta}\n${l.body}`.toLowerCase(),
+		title: l.title.toLowerCase(),
+	}));
+	if (frozen) noteSearchMemo.set(note, text);
+	return text;
+}
+
 export function searchLessonsDetail(dir: string, q: { query: string; topic?: unknown; limit?: unknown }): SearchAnswer {
 	const topic = searchTopic(q.topic);
 	const limit = searchLimit(q.limit);
@@ -2958,7 +3021,7 @@ export function searchLessonsDetail(dir: string, q: { query: string; topic?: unk
 	// A listing that does not depend on the limit is the same answer under the old default.
 	const same = (text: string, returned: number): SearchAnswer => ({ text, returned, legacyText: noLimit ? text : null });
 	const terms = [...new Set(q.query.toLowerCase().split(/\s+/).filter(Boolean))];
-	const notes = readNotes(dir, topic);
+	const notes = readNotesShared(dir, topic);
 	if (!terms.length && topic) {
 		// An empty query with a topic lists that topic's titles (for merging or splitting a large note).
 		if (!notes.length) return same(`주제 "${topic}"가 없습니다.`, 0);
@@ -2973,14 +3036,14 @@ export function searchLessonsDetail(dir: string, q: { query: string; topic?: unk
 	const found: { topic: string; l: Lesson; matched: string[]; inTitle: number }[] = [];
 	let lessons = 0;
 	for (const n of notes) {
-		const head = `${n.topic}\n${n.description}`.toLowerCase();
-		for (const l of n.lessons) {
-			lessons++;
-			const hay = `${head}\n${l.title}\n${l.meta}\n${l.body}`.toLowerCase();
+		if (!terms.length) break;
+		const text = searchTextOf(n);
+		lessons += n.lessons.length;
+		for (let i = 0; i < text.length; i++) {
+			const { hay, title } = text[i];
 			const matched = terms.filter((t) => hay.includes(t));
 			if (!matched.length) continue;
-			const title = l.title.toLowerCase();
-			found.push({ topic: n.topic, l, matched, inTitle: matched.filter((t) => title.includes(t)).length });
+			found.push({ topic: n.topic, l: n.lessons[i], matched, inTitle: matched.filter((t) => title.includes(t)).length });
 		}
 	}
 	const df = new Map<string, number>();
@@ -2994,7 +3057,7 @@ export function searchLessonsDetail(dir: string, q: { query: string; topic?: unk
 		const hits = shown.map((f, i) => `${!f.full && (i === 0 || shown[i - 1].full) ? "--- 일부 단어만 일치 ---\n\n" : ""}${show(f.topic, f.l)}`);
 		const full = ranked.filter((f) => f.full).length;
 		if (!hits.length) {
-			const list = readNotes(dir).map((n) => topicLine({ topic: n.topic, description: n.description, count: n.lessons.length, bytes: 0 }));
+			const list = readNotesShared(dir).map((n) => topicLine({ topic: n.topic, description: n.description, count: n.lessons.length, bytes: 0 }));
 			return {
 				text: truncateBytes(
 					`일치하는 교훈이 없습니다${topic ? ` (topic: ${topic})` : ""}. 주제 목록:\n${list.join("\n") || "(주제 없음)"}`,
