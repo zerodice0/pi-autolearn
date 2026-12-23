@@ -1,11 +1,12 @@
 {
   "name": "pi-autolearn",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "type": "module",
   "private": true,
   "description": "Record agent lessons as Markdown notes in an Obsidian vault (lesson_search / lesson_record)",
   "license": "MIT",
   "pi": { "extensions": ["./index.ts"] },
+  "omp": { "extensions": ["./omp.ts"] },
   "scripts": { "typecheck": "tsc --noEmit -p ." },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

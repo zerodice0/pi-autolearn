@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
 	auditLessonsAsync,
@@ -82,6 +82,7 @@ import {
 } from "./lessons.ts";
 import { closestPairsAsync, loadNeighbors, type NeighborCache, saveNeighbors } from "./neighbors.ts";
 import { COMPACT_GATE, type CompactGate, isGate } from "./gate.ts";
+import { agentDir } from "./host.ts";
 import { watchUpdates } from "./updates.ts";
 import {
 	DEFAULT_DEPTH,
@@ -200,10 +201,10 @@ Text that looks like a secret (API keys, tokens, passwords, private keys) is ref
 
 type State = Exclude<Resolution, { kind: "ask" }>;
 
-export default function autolearn(pi: ExtensionAPI) {
+export default function autolearn(pi: ExtensionAPI, { omp = false } = {}) {
 	// One line above the editor when the checkout moved past the code this process loaded.
-	watchUpdates(pi, "pi-autolearn");
-	const configPath = () => path.join(getAgentDir(), "autolearn.json");
+	if (!omp) watchUpdates(pi, "pi-autolearn");
+	const configPath = () => path.join(agentDir(), "autolearn.json");
 	const cache = new TopicCache();
 	const neighborFile = (dir: string) => `${cacheBase(dir)}.neighbors.json`;
 	/** Closest-lesson tables and word pairs of the last few vaults tidied here, so the next audit compares only what changed. At most a few, the oldest dropped first. */
@@ -226,8 +227,9 @@ export default function autolearn(pi: ExtensionAPI) {
 	let cfg: Config = parseConfig({});
 	let root = process.cwd();
 	let state: State = { kind: "off", ruled: false, reason: "세션이 시작되지 않음" };
+	let ompPromptTarget: { root: string; vault: string; dir: string; topic?: string } | undefined;
 	let asking = false;
-	/** Bumped on session shutdown so a vault prompt from an old session is ignored. */
+	/** Bumped on session shutdown or an omp session change so a vault prompt from an old session is ignored. */
 	let generation = 0;
 	/** Why lessons are off for this session when the project has no stored choice. */
 	let sessionOff: string | undefined;
@@ -263,24 +265,26 @@ export default function autolearn(pi: ExtensionAPI) {
 	let hasUI = false;
 	let notify: (message: string, level: "info" | "warning") => void = () => {};
 	/** Team members (subagent children) exit when their run ends; they never get a compaction capture. */
-	const child = process.env.PI_SUBAGENT_CHILD === "1";
+	let child = !omp && process.env.PI_SUBAGENT_CHILD === "1";
 	let lastAudit = 0;
 	/** notesSignature of the lessons folder when this session last brought its index up to date. */
 	let indexedSignature: string | undefined;
 
 	// ------------------------------------------------------------ scheduled tidy
-	pi.registerFlag("autolearn-tidy", {
-		description: "Run the scheduled lesson tidy for this lessons folder once and exit (started by the timer that /autolearn schedule installs)",
-		type: "string",
-	});
-	pi.registerFlag("autolearn-tidy-now", {
-		description: "With --autolearn-tidy: run even if this host is not the owner, it already ran today or someone is working",
-		type: "boolean",
-		default: false,
-	});
+	if (!omp) {
+		pi.registerFlag("autolearn-tidy", {
+			description: "Run the scheduled lesson tidy for this lessons folder once and exit (started by the timer that /autolearn schedule installs)",
+			type: "string",
+		});
+		pi.registerFlag("autolearn-tidy-now", {
+			description: "With --autolearn-tidy: run even if this host is not the owner, it already ran today or someone is working",
+			type: "boolean",
+			default: false,
+		});
+	}
 	const extensionPath = fileURLToPath(import.meta.url);
 	/** Per-host state: the last prompt in any session here (puts scheduled runs off) and the run notices already shown. */
-	const localFile = () => path.join(getAgentDir(), "autolearn-local.json");
+	const localFile = () => path.join(agentDir(), "autolearn-local.json");
 	type Local = { lastPrompt?: string; seenRuns?: Record<string, string>; embeddingExtension?: string };
 	const readLocal = (): Local => {
 		try {
@@ -327,7 +331,7 @@ export default function autolearn(pi: ExtensionAPI) {
 		});
 	/** The pi launcher a timer runs: pi's managed launcher when present (it finds the current release and its node). */
 	const piLauncher = (): string => {
-		const managed = path.join(getAgentDir(), "bin", "pi");
+		const managed = path.join(agentDir(), "bin", "pi");
 		if (fs.existsSync(managed)) return managed;
 		for (const d of (process.env.PATH ?? "").split(path.delimiter)) if (d && fs.existsSync(path.join(d, "pi"))) return path.join(d, "pi");
 		return "pi";
@@ -335,7 +339,7 @@ export default function autolearn(pi: ExtensionAPI) {
 	/** The environment a timer gives the run; `schedule run` uses the same so a test run fails where the timer would. */
 	const timerEnv = (pathEnv: string): Record<string, string> => ({
 		PATH: pathEnv,
-		...(process.env.PI_CODING_AGENT_DIR ? { PI_CODING_AGENT_DIR: getAgentDir() } : {}),
+		...(process.env.PI_CODING_AGENT_DIR ? { PI_CODING_AGENT_DIR: agentDir() } : {}),
 	});
 	/**
 	 * Where the timer finds node, stable across sessions so the timer is not rewritten each time. pi's
@@ -370,6 +374,7 @@ export default function autolearn(pi: ExtensionAPI) {
 		const known = readLocal().embeddingExtension;
 		return known && fs.existsSync(known) ? known : undefined;
 	};
+	const scheduleLog = (name: string) => path.join(agentDir(), "autolearn", `${name}.log`);
 	const timerSpec = (f: Folder, sc: Schedule): TimerSpec => {
 		const name = timerName(f.vault, f.folder, f.dir);
 		const provider = embeddingExtension();
@@ -389,8 +394,8 @@ export default function autolearn(pi: ExtensionAPI) {
 			argv,
 			cwd: f.dir,
 			env: timerEnv([...new Set(dirs)].join(":")),
-			marker: { dir: f.dir, agentDir: getAgentDir() },
-			log: path.join(getAgentDir(), "autolearn", `${name}.log`),
+			marker: { dir: f.dir, agentDir: agentDir() },
+			log: scheduleLog(name),
 			slots: slots(sc),
 			maxMinutes: sc.maxMinutes,
 		};
@@ -449,7 +454,7 @@ export default function autolearn(pi: ExtensionAPI) {
 		const removed = installedTimers(kind).filter((name) => {
 			if (keep.has(name)) return false;
 			const m = timerMarker(kind, name);
-			if (!m || m.agentDir !== getAgentDir() || !fs.existsSync(m.dir)) return false;
+			if (!m || m.agentDir !== agentDir() || !fs.existsSync(m.dir)) return false;
 			const file = path.join(m.dir, ".autolearn-tidy.json");
 			if (fs.existsSync(file) && !Object.keys(readTidyFile(m.dir)).length) return false;
 			return uninstallTimer(kind, name);
@@ -694,7 +699,7 @@ export default function autolearn(pi: ExtensionAPI) {
 		}
 		log(runSummary(r));
 	};
-	pi.on("input", async (event, ctx) => {
+	if (!omp) pi.on("input", async (event, ctx) => {
 		if (!headless || event.text.trim() !== TRIGGER) return;
 		if (headless.attempted) return { action: "handled" as const };
 		headless.attempted = true;
@@ -709,7 +714,7 @@ export default function autolearn(pi: ExtensionAPI) {
 			return { action: "handled" as const };
 		}
 	});
-	pi.on("message_end", (event) => {
+	if (!omp) pi.on("message_end", (event) => {
 		const m = event.message as { role?: string; stopReason?: string; errorMessage?: string };
 		if (m.role !== "assistant") return;
 		const bad = m.stopReason === "error" ? m.errorMessage || "모델 오류" : m.stopReason === "aborted" ? "중단됨" : undefined;
@@ -725,7 +730,7 @@ export default function autolearn(pi: ExtensionAPI) {
 	});
 	// When the scheduled model fails (after pi's own retries), continue the same run on the fallback model:
 	// the run is not settled yet, so pi -p keeps going instead of exiting.
-	pi.on("agent_before_settle", async (event, ctx) => {
+	if (!omp) pi.on("agent_before_settle", async (event, ctx) => {
 		const h = headless;
 		if (!h?.started || h.recorded || h.timedOut || !h.failure) return;
 		const kind = classifyError(h.failure);
@@ -798,6 +803,7 @@ export default function autolearn(pi: ExtensionAPI) {
 		} catch (e) {
 			cfgError = `설정 파일을 읽을 수 없음: ${e instanceof Error ? e.message : String(e)}`;
 			state = { kind: "off", ruled: false, reason: cfgError };
+			ompPromptTarget = undefined;
 			syncActiveTools();
 			return false;
 		}
@@ -806,6 +812,10 @@ export default function autolearn(pi: ExtensionAPI) {
 			resolved.kind === "ask"
 				? { kind: "off", ruled: false, reason: sessionOff ?? "vault를 고르지 않음 (/autolearn vault <name>)" }
 				: resolved;
+		if (ompPromptTarget && (
+			state.kind !== "on" || ompPromptTarget.root !== root || ompPromptTarget.vault !== state.vault ||
+			ompPromptTarget.dir !== state.dir || ompPromptTarget.topic !== projectEntry(cfg.projectTopics, root)?.value
+		)) ompPromptTarget = undefined;
 		syncActiveTools();
 		return resolved.kind === "ask";
 	};
@@ -846,7 +856,7 @@ export default function autolearn(pi: ExtensionAPI) {
 	 * (`project: true`) stores the pick for this project only.
 	 */
 	const ask = async (ctx: ExtensionContext, asProject = false) => {
-		if (asking) return;
+		if (asking || (omp && child)) return;
 		// With `defaultVault: false` ("none") every project is asked on its own, so the answer stays with the project.
 		const project = asProject || cfg.defaultVault === false;
 		asking = true;
@@ -882,12 +892,18 @@ export default function autolearn(pi: ExtensionAPI) {
 		} catch (e) {
 			if (gen === generation) ctx.ui.notify(`autolearn: ${e instanceof Error ? e.message : String(e)}`, "error");
 		} finally {
-			asking = false;
+			if (!omp || gen === generation) asking = false;
 		}
 	};
 
 	pi.on("session_start", (_event, ctx) => {
-		const tidyDir = pi.getFlag("autolearn-tidy");
+		if (omp) {
+			generation++;
+			asking = false;
+			ompPromptTarget = undefined;
+			child = (ctx as ExtensionContext & { agent?: { kind: string } }).agent?.kind === "sub";
+		}
+		const tidyDir = omp ? undefined : pi.getFlag("autolearn-tidy");
 		if (typeof tidyDir === "string" && tidyDir) {
 			startHeadless(tidyDir);
 			return;
@@ -911,13 +927,13 @@ export default function autolearn(pi: ExtensionAPI) {
 		// Do not block startup on the prompt; tools stay inactive until a vault is chosen.
 		const needVault = refresh() && ctx.hasUI;
 		void syncFolder(true);
-		if (ctx.hasUI && !child) {
+		if (!omp && ctx.hasUI && !child) {
 			try {
 				scheduleNotices();
 			} catch {}
 		}
 		if (needVault) void ask(ctx).catch(() => {});
-		else if (ctx.hasUI && !child) void reconcileTimers(ctx).catch(() => {});
+		else if (!omp && ctx.hasUI && !child) void reconcileTimers(ctx).catch(() => {});
 	});
 
 	/**
@@ -975,7 +991,7 @@ export default function autolearn(pi: ExtensionAPI) {
 						return { text: none, returned: 0, legacyText: requestedSearchLimit(p.limit) === null ? none : null };
 					})();
 			// Measurement record (not model context): what this call returned and what the old default limit would have.
-			try {
+			if (!omp) try {
 				pi.appendEntry("ctx-probe", {
 					v: 1,
 					item: "lesson-search",
@@ -1040,12 +1056,15 @@ export default function autolearn(pi: ExtensionAPI) {
 		// A user prompt starts a new run: reset the capture counter here rather than on the low-level agent_start,
 		// which also fires for retries and continuations. Re-sync tools in case the session restored another loadout.
 		if (!capturing) toolCalls = 0;
-		syncActiveTools();
+		if (omp) refresh();
+		else syncActiveTools();
 		if (!headless) {
 			const last = Date.parse(readLocal().lastPrompt ?? "");
 			if (!(Date.now() - last < 60_000)) writeLocal((l) => void (l.lastPrompt = new Date().toISOString()));
 		}
 		const sections = event.systemPromptOptions.sections;
+		// Only omp passes back the section from the previous prompt.
+		const cached = ompPromptTarget && sections.autolearn;
 		delete sections.autolearn;
 		if (!on()) return;
 		let s: ReturnType<typeof target>;
@@ -1057,6 +1076,10 @@ export default function autolearn(pi: ExtensionAPI) {
 		}
 		// Notes recorded on another host may have arrived since the last check.
 		void syncFolder(false);
+		if (cached !== undefined) {
+			sections.autolearn = cached;
+			return;
+		}
 		const topics = s.read ? cache.list(s.read) : [];
 		sections.autolearn = buildPromptBlock({
 			vault: s.vault,
@@ -1064,10 +1087,11 @@ export default function autolearn(pi: ExtensionAPI) {
 			topics,
 			projectTopic: projectTopic(root, cfg.projectTopics, topics.map((t) => t.topic)),
 		});
+		if (omp) ompPromptTarget = { root, vault: s.vault, dir: s.dir, topic: projectEntry(cfg.projectTopics, root)?.value };
 	});
 
 	// Auto-continue capture turn (off by default; skipped without UI since print mode only prints the last reply).
-	pi.on("tool_execution_end", () => {
+	if (!omp) pi.on("tool_execution_end", () => {
 		if (capturing === "compact") captureCalls++;
 		if (capturing) return;
 		toolCalls++;
@@ -1075,9 +1099,10 @@ export default function autolearn(pi: ExtensionAPI) {
 	});
 	pi.on("tool_call", (event) => {
 		if (capturing && !TOOLS.includes(event.toolName)) return { block: true, reason: REFUSED };
+		if (omp && !capturing && !("parentToolCallId" in event && event.parentToolCallId !== undefined)) toolCalls++;
 	});
 	pi.on("agent_before_settle", async (event, ctx) => {
-		if (!on() || capturing || !ctx.hasUI || event.outcome !== "completed") return;
+		if (!on() || capturing || !ctx.hasUI || event.outcome !== "completed" || (omp && child)) return;
 		if (cfg.autoContinue && toolCalls >= cfg.minToolCalls) {
 			capturing = "nudge";
 			return {
@@ -1085,7 +1110,7 @@ export default function autolearn(pi: ExtensionAPI) {
 				continue: true,
 			};
 		}
-		if (!cfg.autoTidy || Date.now() - lastAudit < AUDIT_EVERY_MS) return;
+		if (omp || !cfg.autoTidy || Date.now() - lastAudit < AUDIT_EVERY_MS) return;
 		const checkedBefore = lastAudit;
 		lastAudit = Date.now();
 		try {
@@ -1129,7 +1154,7 @@ export default function autolearn(pi: ExtensionAPI) {
 	// a due capture defers that compaction by one capture turn, and the compactor asks again afterwards.
 	const compactCaptureDue = () =>
 		cfg.compactCapture && !!on() && hasUI && !child && sinceCapture >= cfg.compactMinToolCalls;
-	pi.events.on(COMPACT_GATE, (data) => {
+	if (!omp) pi.events.on(COMPACT_GATE, (data) => {
 		if (!isGate(data)) return;
 		const gate: CompactGate = data;
 		// At settle, an automated turn that has started is over: the run that just settled was that turn.
@@ -1161,7 +1186,7 @@ export default function autolearn(pi: ExtensionAPI) {
 		notify("autolearn: 압축하기 전에 교훈을 캡처하는 턴을 실행합니다.", "info");
 	});
 	// A mid-run capture ends when it answers without tools (or after too many calls); the task then resumes.
-	pi.on("turn_end", (event) => {
+	if (!omp) pi.on("turn_end", (event) => {
 		if (capturing !== "compact" || !midRun || event.outcome !== "completed") return;
 		if (event.toolResults.length && captureCalls < MID_RUN_CAPTURE_MAX_CALLS) return;
 		finishCapture();
@@ -1275,7 +1300,8 @@ export default function autolearn(pi: ExtensionAPI) {
 		for (const w of configWarnings(cfg, discoverVaults(cfg))) lines.push(`config warning: ${w}`);
 		lines.push(`default vault: ${defaultVaultOf(cfg) ?? "(없음, 새 프로젝트마다 물음)"}`);
 		lines.push(`enabled: ${cfg.enabled} · autoContinue: ${cfg.autoContinue} · minToolCalls: ${cfg.minToolCalls} · autoTidy: ${cfg.autoTidy}`);
-		lines.push(
+		if (omp) lines.push("omp에서 실행 중입니다. 정리와 압축 전 캡처는 pi에서만 실행합니다.");
+		else lines.push(
 			`compactCapture: ${cfg.compactCapture} · compactMinToolCalls: ${cfg.compactMinToolCalls} · tool calls since last capture: ${sinceCapture}`,
 		);
 		lines.push(`embedding: ${connectEmbedding(pi)?.statusLine() ?? EMBEDDING_MISSING}`);
@@ -1331,14 +1357,15 @@ export default function autolearn(pi: ExtensionAPI) {
 		const sc = readSchedule(f.dir);
 		const lines = [`${f.vault}/${f.folder} (${f.dir})`];
 		if (!sc) {
-			lines.push("예약 정리: 없음 (작업 세션이 하루 한 번 정리 턴을 실행). 설정: /autolearn schedule");
+			lines.push(omp ? "예약 정리: 없음" : "예약 정리: 없음 (작업 세션이 하루 한 번 정리 턴을 실행). 설정: /autolearn schedule");
 			return lines.join("\n");
 		}
 		const host = hostName(cfg);
 		lines.push(`예약 정리: ${scheduleLine(sc)}`, `설정: ${sc.updated || "?"} (${sc.updatedBy || "?"})`);
-		const kind = timerKind();
+		const kind = omp ? undefined : timerKind();
 		const name = timerName(f.vault, f.folder, f.dir);
-		if (sc.owner === host) {
+		if (omp) lines.push(`로그: ${scheduleLog(name)}`);
+		else if (sc.owner === host) {
 			if (!kind) lines.push("이 기기: 담당이지만 이 운영체제에서는 예약 실행을 등록할 수 없음");
 			else {
 				const current = timerCurrent(kind, timerSpec(f, sc));
@@ -1390,6 +1417,10 @@ export default function autolearn(pi: ExtensionAPI) {
 		return next;
 	};
 	const scheduleCommand = async (arg: string, ctx: ExtensionContext) => {
+		if (omp && arg !== "status" && arg !== "log") {
+			ctx.ui.notify("정리와 예약은 pi에서 실행합니다", "info");
+			return;
+		}
 		const words = arg.split(/\s+/).filter(Boolean);
 		const sub = words[0] ?? "";
 		const f = currentFolder();
@@ -1398,7 +1429,7 @@ export default function autolearn(pi: ExtensionAPI) {
 			return;
 		}
 		const host = hostName(cfg);
-		const kind = timerKind();
+		const kind = omp ? undefined : timerKind();
 		if (sub === "") {
 			if (!ctx.hasUI) {
 				ctx.ui.notify(SCHEDULE_USAGE, "warning");
@@ -1476,7 +1507,7 @@ export default function autolearn(pi: ExtensionAPI) {
 		if (sub === "log" && words.length === 1) {
 			const runs = readRuns(f!.dir);
 			const sc = readSchedule(f!.dir);
-			const file = sc ? timerSpec(f!, sc).log : undefined;
+			const file = sc ? (omp ? scheduleLog(timerName(f!.vault, f!.folder, f!.dir)) : timerSpec(f!, sc).log) : undefined;
 			let tail = "";
 			try {
 				if (file) tail = fs.readFileSync(file, "utf8").split("\n").slice(-30).join("\n");
@@ -1566,6 +1597,10 @@ export default function autolearn(pi: ExtensionAPI) {
 					set("compactMinToolCalls", Number(arg.slice(4)));
 					refresh();
 				} else if (verb === "capture" && !arg) {
+					if (omp && child) {
+						ctx.ui.notify("하위 에이전트에서는 교훈 캡처를 실행하지 않습니다.", "warning");
+						return;
+					}
 					if (!on()) {
 						ctx.ui.notify(`교훈 기능이 꺼져 있습니다: ${offReason()}`, "warning");
 						return;
@@ -1656,6 +1691,10 @@ export default function autolearn(pi: ExtensionAPI) {
 					set("autoTidy", arg === "on");
 					refresh();
 				} else if (verb === "tidy" && !arg) {
+					if (omp) {
+						ctx.ui.notify("정리와 예약은 pi에서 실행합니다", "info");
+						return;
+					}
 					if (!on()) {
 						ctx.ui.notify(`교훈 기능이 꺼져 있습니다: ${offReason()}`, "warning");
 						return;
