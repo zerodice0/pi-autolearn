@@ -1,6 +1,6 @@
 # pi-autolearn
 
-pi-autolearn은 에이전트가 작업 중에 알게 된 교훈을 Obsidian vault 안의 Markdown 노트에 기록하는 pi 확장입니다. 노트 형식과 동작은 [교훈 저장 형식과 확장 동작 (v2)](docs/LESSONS.md)에서 정합니다.
+pi-autolearn은 에이전트가 작업 중에 알게 된 교훈을 Obsidian vault 안의 Markdown 노트에 기록하는 pi·omp 확장입니다. 노트 형식과 동작은 [교훈 저장 형식과 확장 동작 (v2)](docs/LESSONS.md)에서 정합니다.
 
 ## 동작
 
@@ -26,6 +26,22 @@ pi-autolearn은 에이전트가 작업 중에 알게 된 교훈을 Obsidian vaul
 - 설정은 `/autolearn setup` 화면에서 모두 고칠 수 있습니다. 첫 화면에 모든 항목과 현재 값이 나오고, 항목을 고르면 그 항목을 고친 뒤 다시 첫 화면으로 돌아옵니다.
 
 UI가 없는 실행(print 모드, 서브에이전트)에서는 vault를 묻지 않습니다. 따라서 `rules`, `projects`, `defaultVault` 중 하나로 vault가 이미 정해진 프로젝트에서만 교훈 기능이 켜집니다(`defaultVault`가 없거나 `none`이고 규칙과 저장된 선택도 없으면 꺼집니다).
+
+## omp에서 쓰기
+
+omp(oh-my-pi)에서도 같은 vault와 설정으로 교훈을 찾고 기록합니다. omp용 진입 파일은 `omp.ts`이고, `package.json`의 `omp.extensions`가 이 파일을 가리킵니다. `~/.omp/agent/config.yml`의 `extensions`에 이 패키지 폴더를 넣습니다. pi가 `pi update`로 받은 체크아웃을 넣으면 한 번 갱신할 때 pi와 omp가 함께 새 버전을 씁니다.
+
+```yaml
+extensions:
+  - ~/.pi/agent/git/github.com/zerodice0/pi-autolearn
+```
+
+- 설정, 이 기기의 상태, 벡터 캐시는 pi와 같은 `~/.pi/agent` 아래 파일을 씁니다. omp에서는 `PI_CODING_AGENT_DIR`이 omp의 폴더를 뜻하므로 읽지 않습니다. pi의 폴더를 옮겼다면 `AUTOLEARN_PI_DIR`에 그 경로를 넣습니다.
+- omp에서 두 교훈 도구는 `bash` 안의 명령입니다(`lesson_search '<검색어>'`, `lesson_record -j '<json>'`).
+- 시스템 프롬프트에 넣은 주제 목록은 세션 동안 바꾸지 않습니다. 도중에 바뀌면 프롬프트 캐시를 다시 만들어야 하기 때문입니다. 압축, `/clear`, 세션 전환, vault 변경 뒤에는 다시 만듭니다.
+- `autoContinue`(기본값 꺼짐)를 켜면 omp에서도 실행이 끝날 때 캡처 턴을 한 번 실행합니다. 이때 `bash`는 교훈 명령만 담은 경우에만 통과합니다. 서브에이전트에서는 캡처하지 않습니다.
+- 자동 정리, 예약 정리, 압축 직전 캡처는 pi에서만 실행합니다. 같은 vault이므로 omp가 쓴 교훈도 pi가 정리합니다. 예약 정리의 「작업 중이면 미루기」는 omp에서 보낸 프롬프트도 셉니다.
+- 의미 검색을 쓰려면 omp에 `embedding:connect` 이벤트에 답하는 확장이 있어야 합니다. 없으면 단어 검색으로 답합니다.
 
 ## 설정
 
@@ -129,7 +145,7 @@ bun test            # tests/*.test.ts
 pi -ne -e ./index.ts   # 이 확장만 불러와서 실행
 ```
 
-순수 로직은 `lessons.ts`에 있고, pi와 연결하는 코드는 `index.ts`에 있습니다. `embedding-link.ts`는 pi 이벤트 버스로 [pi-embedding-gemma2](https://github.com/zerodice0/pi-embedding-gemma2)의 API를 찾습니다. `semantic.ts`는 의미 검색과 벡터 캐시, `neighbors.ts`는 뜻이 가까운 교훈 쌍 계산, `setup.ts`는 `/autolearn setup` 화면입니다. `scripts/`는 검색 품질 측정 도구입니다(위의 「검색 품질 측정」).
+순수 로직은 `lessons.ts`에 있고, pi와 연결하는 코드는 `index.ts`에 있습니다. `omp.ts`는 omp의 이벤트를 `index.ts`가 쓰는 모양으로 바꾸고, `host.ts`는 둘이 함께 쓰는 폴더를 정합니다. `embedding-link.ts`는 pi 이벤트 버스로 [pi-embedding-gemma2](https://github.com/zerodice0/pi-embedding-gemma2)의 API를 찾습니다. `semantic.ts`는 의미 검색과 벡터 캐시, `neighbors.ts`는 뜻이 가까운 교훈 쌍 계산, `setup.ts`는 `/autolearn setup` 화면입니다. `scripts/`는 검색 품질 측정 도구입니다(위의 「검색 품질 측정」).
 
 ## 검색 품질 측정 (`scripts/search-probe.ts`)
 
@@ -145,6 +161,19 @@ bun scripts/search-probe.ts replay --sample 100 --judge-model <provider/model>  
 - `report`: (a) 기기별·전체 검색 방식 비율, 단어 검색으로 물러난 이유, 의미 검색과 단어 검색의 지연 p50·p95, (b) 재질의율, (c) 사용률을 0.14.0 이전과 이후로 나눠 보여 줍니다. (b)와 (c)는 약한 신호입니다. 재질의가 첫 결과가 쓸모없었다는 뜻일 수도 있고 다른 주제를 찾는 것일 수도 있으며, 사용률은 제목이나 본문의 코드 조각이 이후 글에 나온 정도만 봅니다. 0.14.0 이전/이후는 기기마다 이름표가 붙은 첫 답의 시각으로 나누고, 오류와 vault가 없을 때의 답은 따로 셉니다. 출력에는 양쪽의 호출 수와, 호출마다 다른 호출의 결과를 짝지어 잰 우연 기준선이 함께 나옵니다. 95% 신뢰구간은 호출이 세션별로 몰려 있어 실제보다 좁습니다.
 - `replay`: 0.14.0 이전 검색어에서 고정 시드로 `--sample`개(기본 100)를 뽑아, 이 기기에서 vault를 찾을 수 있는 것만 현재 vault에서 두 방식으로 다시 검색합니다. 판정 모델(`--judge-model <provider/model>`, 필수이며 기본값이 없습니다)이 `pi --no-session -p`로 검색어당 한 번, 어느 방식인지 모르는 채 두 목록의 제목과 짧은 본문을 보고 더 나은 쪽, 비김, 둘 다 빗나감을 고릅니다. 목록 순서는 무작위이고, 호출이 실패하면 한 번 다시 시도합니다. 결과는 승·무·둘 다 빗나감의 수와 95% 신뢰구간으로 출력하고, 판정 전체를 `judgements.jsonl`에 저장합니다. 벡터 캐시와 임베딩 상태는 데이터 폴더 안의 따로 둔 agent 폴더에 쓰며, 실제 `autolearn.json`과 `embedding.json`은 읽기만 합니다. `PI_EMBEDDING_GEMMA2_DIR`에 제공 확장의 체크아웃을 지정할 수 있습니다. 환경 변수가 없으면 저장소의 형제 디렉터리 `../pi-embedding-gemma2`를 찾습니다. 제공 확장이 없으면 단어 검색만 실행하고 두 방식을 비교하지 않았다고 알립니다.
 - 호스트 이름, 모델, 경로는 모두 인자로 받습니다. 데이터에는 실제 검색어가 들어 있으므로 `--out`(기본 `~/.cache/search-probe-data`)이 저장소 안이면 거부합니다. `events.jsonl`에는 도구 인자(명령, 파일 내용, 경로)가 남을 수 있습니다. 흔한 토큰 모양은 `[REDACTED]`로 바꾸지만 보장하지는 않으므로 데이터 폴더를 비공개로 두세요. 자세한 내용은 [명세의 15절](docs/LESSONS.md#15-검색-품질-측정-도구)에 있습니다.
+
+## 0.18.0에서 바뀐 점
+
+- omp에서도 쓸 수 있습니다(위의 「omp에서 쓰기」).
+- 정리 검사가 전에 찾은 결과를 더 많이 다시 씁니다. 찾는 쌍, 순서, 점수는 전과 같습니다. 교훈 몇 개가 바뀌면 단어로 비슷한 쌍을 처음부터 다시 찾지 않고 바뀐 교훈과 전에 찾은 후보만 다시 계산하고, 벡터가 그대로면 뜻이 가까운 쌍의 표를 그대로 씁니다.
+- 노트 안에서 교훈의 순서가 바뀌어도 자리를 옮긴 교훈만 다시 비교합니다. 전에는 모든 교훈을 처음부터 비교했습니다.
+- 이전 버전과 같은 기기에서 번갈아 잰 중앙값입니다(ms). 새 프로세스의 첫 검사 시간은 줄지 않았습니다.
+
+| 정리 검사 | 교훈 1,324개 | 교훈 9,999개 |
+|---|---:|---:|
+| 노트를 고친 뒤 단어 쌍 | 133 → 4.0 | 550 → 2.1 |
+| 노트를 고친 뒤 뜻이 가까운 쌍 | 17.9 → 3.5 | 79 → 25 |
+| 바뀐 노트가 없을 때 전체 | 15 → 1.3 | 65 → 1.7 |
 
 ## 0.17.0에서 바뀐 점
 
