@@ -2006,6 +2006,112 @@ function wordDot(a: Set<string>, b: Set<string>, weights: ReadonlyMap<string, nu
 	return dot;
 }
 
+type WordScanIndex = {
+	ids: ReadonlyMap<string, number>;
+	rows: number[][];
+	postings: Int32Array[];
+	weight: number[];
+	norms: number[];
+};
+type WordScanCache = { limit: number; capture: (index: WordScanIndex) => Generator<void, void, void> };
+type AuditPair = { i: number; j: number; score: number };
+
+function spreadWordWeight(sum: Float64Array, posting: Int32Array, start: number, weight: number): void {
+	for (let k = start; k < posting.length; k++) sum[posting[k]] += weight;
+}
+
+function* indexedWordPairs(
+	tokens: readonly Set<string>[], floor: number,
+	model?: { weights: ReadonlyMap<string, number>; norms: number[] }, cache?: WordScanCache,
+): Generator<void, AuditPair[], void> {
+	const n = tokens.length;
+	const out: AuditPair[] = [];
+	const ids = new Map<string, number>();
+	const weight: number[] = [];
+	const lists: number[][] = [];
+	const rows: number[][] = [];
+	for (let i = 0; i < n; i++) {
+		const row: number[] = [];
+		for (const t of tokens[i]) {
+			let id = ids.get(t);
+			if (id === undefined) {
+				id = lists.length;
+				ids.set(t, id);
+				if (model) weight.push(model.weights.get(t)!);
+				lists.push([]);
+			}
+			lists[id].push(i);
+			row.push(id);
+		}
+		rows.push(row);
+		if (i % 256 === 255) yield;
+	}
+	const postings = lists.map((list) => Int32Array.from(list));
+	let norms: number[];
+	if (model) norms = model.norms;
+	else {
+		for (const list of postings) weight.push(wordWeight(n, list.length));
+		norms = [];
+		for (let i = 0; i < n; i++) {
+			let sum = 0;
+			for (const id of rows[i]) sum += weight[id];
+			norms.push(Math.sqrt(sum));
+			if (i % 256 === 255) yield;
+		}
+	}
+	if (cache) yield* cache.capture({ ids, rows, postings, weight, norms });
+	// `seen[id]`: lessons of the word's list already handled as `i`, so the list from there on holds the `j` after `i`.
+	const seen = new Int32Array(postings.length);
+	const marks = new Int32Array(postings.length);
+	const otherMarks = cache && floor > 1e-9 ? new Int32Array(postings.length) : undefined;
+	const sum = new Float64Array(n);
+	const safeFloor = floor - 1e-9;
+	const common = n / 64;
+	for (let i = 0; i < n; i++) {
+		const row = rows[i];
+		const mark = i + 1;
+		const normI = norms[i];
+		const skipLimit = otherMarks ? (safeFloor * normI) ** 2 : 0;
+		let skipped = 0;
+		for (const id of row) {
+			marks[id] = mark;
+			const list = postings[id];
+			const w = weight[id];
+			const start = ++seen[id];
+			// The skipped words alone cannot supply enough of i's squared norm to reach the floor.
+			if (otherMarks && list.length > common && skipped + w < skipLimit) {
+				skipped += w;
+				continue;
+			}
+			spreadWordWeight(sum, list, start, w);
+		}
+		for (let j = i + 1; j < n; j++) {
+			let dot = sum[j];
+			if (!dot) continue;
+			sum[j] = 0;
+			const norm = normI * norms[j];
+			const required = safeFloor * norm;
+			if (dot < required && (!skipped || dot + skipped < required)) continue;
+			// The first sum is in i's order; score uses j's order only when j is smaller.
+			const other = rows[j];
+			if (other.length < row.length) {
+				dot = 0;
+				for (const id of other) if (marks[id] === mark) dot += weight[id];
+			} else if (skipped) {
+				dot = 0;
+				const stamp = j + 1;
+				for (const id of other) otherMarks![id] = stamp;
+				for (const id of row) if (otherMarks![id] === stamp) dot += weight[id];
+			}
+			const score = dot / norm;
+			if (score >= floor) out.push({ i, j, score });
+		}
+		yield;
+		if (cache && out.length > cache.limit) return out;
+	}
+	return out;
+}
+
 /**
  * Compares lessons by the words they share, each weighted by how rare it is among `lessons` (squared
  * idf, cosine of the two word sets), plus the bigram Dice coefficient of their titles.
@@ -2064,70 +2170,17 @@ export class SimilarityModel {
 	 * score `score(i, j)` gives. A positive floor needs at least one shared word.
 	 * A generator that yields after each lesson, so a caller can give the event loop a turn.
 	 */
-	*scoredPairs(floor: number): Generator<void, { i: number; j: number; score: number }[], void> {
+	scoredPairs(floor: number): Generator<void, AuditPair[], void> {
+		return floor > 0 ? indexedWordPairs(this.tokens, floor, { weights: this.weights, norms: this.norms }) : this.exhaustivePairs(floor);
+	}
+
+	/** With a nonpositive floor, even pairs sharing nothing qualify. */
+	private *exhaustivePairs(floor: number): Generator<void, AuditPair[], void> {
 		const n = this.tokens.length;
-		const out: { i: number; j: number; score: number }[] = [];
-		if (!(floor > 0)) {
-			// Every pair qualifies, even those sharing nothing: there is no index to speed that up.
-			for (let i = 0; i < n; i++) {
-				for (let j = i + 1; j < n; j++) {
-					const score = this.score(i, j);
-					if (score >= floor) out.push({ i, j, score });
-				}
-				yield;
-			}
-			return out;
-		}
-		const ids = new Map<string, number>();
-		const weight: number[] = [];
-		const lists: number[][] = [];
-		const rows: number[][] = [];
+		const out: AuditPair[] = [];
 		for (let i = 0; i < n; i++) {
-			const row: number[] = [];
-			for (const t of this.tokens[i]) {
-				let id = ids.get(t);
-				if (id === undefined) {
-					id = lists.length;
-					ids.set(t, id);
-					weight.push(this.weights.get(t)!);
-					lists.push([]);
-				}
-				lists[id].push(i);
-				row.push(id);
-			}
-			rows.push(row);
-			if (i % 256 === 255) yield;
-		}
-		// `seen[id]`: lessons of the word's list already handled as `i`, so the list from there on holds the `j` after `i`.
-		const postings = lists.map((list) => Int32Array.from(list));
-		const seen = new Int32Array(postings.length);
-		const marks = new Int32Array(postings.length);
-		const sum = new Float64Array(n);
-		const norms = this.norms;
-		const safeFloor = floor - 1e-9;
-		for (let i = 0; i < n; i++) {
-			const row = rows[i];
-			const mark = i + 1;
-			for (const id of row) {
-				marks[id] = mark;
-				const list = postings[id];
-				const w = weight[id];
-				for (let k = ++seen[id]; k < list.length; k++) sum[list[k]] += w;
-			}
-			const normI = norms[i];
 			for (let j = i + 1; j < n; j++) {
-				let dot = sum[j];
-				if (!dot) continue;
-				sum[j] = 0;
-				const norm = normI * norms[j];
-				if (dot < safeFloor * norm) continue;
-				// The first sum is in i's order; score uses j's order only when j is smaller.
-				const other = rows[j];
-				if (other.length < row.length) {
-					dot = 0;
-					for (const id of other) if (marks[id] === mark) dot += weight[id];
-				}
-				const score = dot / norm;
+				const score = this.score(i, j);
 				if (score >= floor) out.push({ i, j, score });
 			}
 			yield;
@@ -2506,46 +2559,464 @@ export interface AuditOptions {
 	meaningPairs?: { i: number; j: number; cos: number }[];
 	/** Remembers the closest lesson of each vector between audits, so an audit after a few edits compares only the vectors that changed. */
 	neighbors?: NeighborCache;
-	/**
-	 * Word pairs shared by audits of the very same lessons (the same `Lesson` objects) at different depths:
-	 * the first audit fills it, later ones with the same lessons only filter what it holds.
-	 */
+	/** Reuses the word index and candidate pairs between audits of frozen lessons. */
 	words?: WordPairCache;
 }
 
-/** Word pairs of one set of lessons, see `AuditOptions.words`. Mutable lessons must stay unchanged while sharing this cache. */
+type AuditLesson = { topic: string; lesson: Lesson };
+type AuditPosting = {
+	token: string;
+	original: Int32Array | undefined;
+	inserted: AuditWordRow[] | undefined;
+	df: number;
+	baseDf: number;
+	baseWeight: number;
+	epoch: number;
+	weight: number;
+};
+type AuditWordRow = {
+	words: LessonWords;
+	lesson: Lesson;
+	postings: AuditPosting[];
+	at: number;
+	slot: number;
+	seen: number;
+	created: number;
+	changed: number;
+	baseNorm: number;
+	norm: number;
+	epoch: number;
+};
+type AuditCandidate = {
+	a: AuditWordRow;
+	b: AuditWordRow;
+	base: number;
+	score: number;
+	epoch: number;
+	scored: number;
+	first: AuditWordRow;
+};
+
+const WORD_CACHE_MARGIN = 1.30;
+const WORD_CACHE_MAX_PAIRS = 250_000;
+const pairOrder = (a: AuditPair, b: AuditPair) => a.i - b.i || a.j - b.j;
+const auditScoreOrder = (a: AuditPair, b: AuditPair) => b.score - a.score || pairOrder(a, b);
+
+/** An index for one corpus. Candidate bounds and norms are anchored to one set of reference weights. */
+class AuditWordIndex {
+	private rows: AuditWordRow[] = [];
+	// Postings use stable slots; reordering only changes each row's current position.
+	private readonly slots: AuditWordRow[] = [];
+	private removed = 0;
+	private readonly identities = new WeakMap<Lesson, AuditWordRow>();
+	private readonly titles = new Map<string, AuditWordRow>();
+	private readonly postings = new Map<string, AuditPosting>();
+	private readonly different = new Set<AuditPosting>();
+	private readonly candidates: AuditCandidate[] = [];
+	private readonly edits: AuditCandidate[] = [];
+	private baseN = 0;
+	private cutoff = Infinity;
+	private version = 0;
+	private n = 0;
+	private weightEpoch = 1;
+	private longest = 0;
+	private spread = 1;
+	private rounding = 1;
+
+	private makeRow(lesson: Lesson, at: number): AuditWordRow {
+		const words = wordsOf(lesson);
+		const row: AuditWordRow = { words, lesson, postings: [], at, slot: this.slots.length, seen: this.version, created: this.version, changed: this.version, baseNorm: 0, norm: 0, epoch: 0 };
+		this.slots.push(row);
+		this.longest = Math.max(this.longest, words.tokens.size);
+		return row;
+	}
+
+	private attach(row: AuditWordRow, touched: Map<AuditPosting, number>): void {
+		this.identities.set(row.lesson, row);
+		this.titles.set(row.lesson.title, row);
+		for (const token of row.words.tokens) {
+			let post = this.postings.get(token);
+			if (!post) {
+				post = { token, original: undefined, inserted: undefined, df: 0, baseDf: 0, baseWeight: 0, epoch: 0, weight: 0 };
+				this.postings.set(token, post);
+			}
+			if (!touched.has(post)) touched.set(post, post.df);
+			post.df++;
+			(post.inserted ??= []).push(row);
+			row.postings.push(post);
+		}
+	}
+
+	private setBaseNorm(row: AuditWordRow): void {
+		let sum = 0;
+		for (const p of row.postings) sum += p.baseWeight;
+		row.baseNorm = Math.sqrt(sum);
+	}
+
+	private weight(p: AuditPosting): number {
+		if (p.epoch !== this.weightEpoch) {
+			p.epoch = this.weightEpoch;
+			p.weight = wordWeight(this.n, p.df);
+		}
+		return p.weight;
+	}
+
+	private norm(row: AuditWordRow): number {
+		if (row.epoch !== this.weightEpoch) {
+			let sum = 0;
+			for (const p of row.postings) sum += this.weight(p);
+			row.norm = Math.sqrt(sum);
+			row.epoch = this.weightEpoch;
+		}
+		return row.norm;
+	}
+
+	private dot(a: AuditWordRow, b: AuditWordRow, base: boolean): number {
+		const small = a.postings.length <= b.postings.length ? a : b;
+		const other = small === a ? b : a;
+		let sum = 0;
+		for (const p of small.postings) if (other.words.tokens.has(p.token)) sum += base ? p.baseWeight : this.weight(p);
+		return sum;
+	}
+
+	score(i: number, j: number): number {
+		const a = this.rows[i];
+		const b = this.rows[j];
+		const dot = this.dot(a, b, false);
+		const norm = this.norm(a) * this.norm(b);
+		return norm ? dot / norm : 0;
+	}
+
+	isSimilar(i: number, j: number, score: number, min = SIMILAR_SCORE): boolean {
+		return score >= min || (score >= SIMILAR_WEAK_SCORE && dice(this.rows[i].words.title, this.rows[j].words.title) >= SIMILAR_TITLE);
+	}
+
+	private *build(all: readonly AuditLesson[], floor: number): Generator<void, boolean, void> {
+		this.n = this.baseN = all.length;
+		this.cutoff = floor / (WORD_CACHE_MARGIN - (WORD_CACHE_MARGIN - 1) * floor);
+		const tokens: Set<string>[] = [];
+		for (let i = 0; i < all.length; i++) {
+			const lesson = all[i].lesson;
+			const row = this.makeRow(lesson, i);
+			this.identities.set(lesson, row);
+			this.titles.set(lesson.title, row);
+			this.rows.push(row);
+			tokens.push(row.words.tokens);
+			if (i % 128 === 127) yield;
+		}
+		const pairs = yield* indexedWordPairs(tokens, this.cutoff, undefined, {
+			limit: WORD_CACHE_MAX_PAIRS,
+			capture: (index) => this.capture(index),
+		});
+		if (pairs.length > WORD_CACHE_MAX_PAIRS) return false;
+		for (const { i, j, score } of pairs) {
+			const a = this.rows[i];
+			this.candidates.push({ a, b: this.rows[j], base: score, score, epoch: this.weightEpoch, scored: this.version, first: a });
+		}
+		this.candidates.sort((a, b) => b.base - a.base);
+		return true;
+	}
+
+	private *capture({ ids, rows, postings, weight, norms }: WordScanIndex): Generator<void, void, void> {
+		const byId: AuditPosting[] = [];
+		for (const [token, id] of ids) {
+			const original = postings[id];
+			const df = original.length;
+			const baseWeight = weight[id];
+			const post = { token, original, inserted: undefined, df, baseDf: df, baseWeight, epoch: this.weightEpoch, weight: baseWeight };
+			byId[id] = post;
+			this.postings.set(token, post);
+			if (id % 2048 === 2047) yield;
+		}
+		for (let i = 0; i < this.rows.length; i++) {
+			const row = this.rows[i];
+			row.norm = row.baseNorm = norms[i];
+			row.epoch = this.weightEpoch;
+			row.postings = rows[i].map((id) => byId[id]);
+			if (i % 256 === 255) yield;
+		}
+	}
+
+	static *create(all: readonly AuditLesson[], floor: number): Generator<void, AuditWordIndex | undefined, void> {
+		const index = new AuditWordIndex();
+		return (yield* index.build(all, floor)) ? index : undefined;
+	}
+
+	*update(all: readonly AuditLesson[], floor: number): Generator<void, boolean, void> {
+		if (floor < this.cutoff) return false;
+		const stamp = ++this.version;
+		const added: AuditWordRow[] = [];
+		const next: AuditWordRow[] = [];
+		if (all.length * 2 < this.rows.length) return false;
+		let cursor = 0;
+		for (let i = 0; i < all.length; i++) {
+			const lesson = all[i].lesson;
+			const prior = this.rows[cursor];
+			let row = prior?.lesson === lesson && prior.seen !== stamp ? prior : this.identities.get(lesson);
+			if (!row || row.at < 0 || row.seen === stamp) {
+				// An edit reparses the whole note; match unchanged text even when its identity is new.
+				row = this.titles.get(lesson.title);
+				if (!row || row.seen === stamp || row.lesson.body !== lesson.body) {
+					row = this.makeRow(lesson, i);
+					added.push(row);
+					if (added.length * 2 > all.length) return false;
+				} else {
+					row.lesson = lesson;
+					this.identities.set(lesson, row);
+				}
+			}
+			if (row.created !== stamp) cursor = row.at + 1;
+			row.at = i;
+			row.seen = stamp;
+			next.push(row);
+			if (i % 128 === 127) yield;
+		}
+		const touched = new Map<AuditPosting, number>();
+		if (this.rows.length !== next.length - added.length) {
+			for (const row of this.rows) {
+				if (row.seen === stamp) continue;
+				this.removed++;
+				row.at = -1;
+				if (this.titles.get(row.lesson.title) === row) this.titles.delete(row.lesson.title);
+				for (const p of row.postings) {
+					if (!touched.has(p)) touched.set(p, p.df);
+					p.df--;
+				}
+			}
+		}
+		if (this.removed > Math.max(128, this.baseN / 4)) return false;
+		this.rows = next;
+		const reweight = this.n !== next.length;
+		if (reweight) this.weightEpoch++;
+		this.n = next.length;
+		for (const row of added) this.attach(row, touched);
+		for (const [p, oldDf] of touched) {
+			const df = p.df;
+			if (!df) {
+				this.postings.delete(p.token);
+				this.different.delete(p);
+				continue;
+			}
+			if (!p.baseDf) {
+				p.baseDf = Math.min(this.baseN, df);
+				p.baseWeight = wordWeight(this.baseN, p.baseDf);
+			}
+			if (df === p.baseDf) this.different.delete(p);
+			else this.different.add(p);
+			if (reweight || df === oldDf) continue;
+			p.epoch = 0;
+			if (p.original) for (let i = 0; i < p.original.length; i++) {
+				const row = this.slots[p.original[i]];
+				row.changed = stamp;
+				row.epoch = 0;
+			}
+			if (p.inserted) for (const row of p.inserted) {
+				row.changed = stamp;
+				row.epoch = 0;
+			}
+		}
+		const delta = Math.log((this.n + 1) / (this.baseN + 1));
+		if (delta <= -1) return false;
+		// Unchanged df adds the same delta to every sqrt(weight), which was at least 1.
+		const scale = (1 + delta) ** 2;
+		let lo = Math.min(1, scale);
+		let hi = Math.max(1, scale);
+		for (const p of this.different) {
+			const ratio = this.weight(p) / p.baseWeight;
+			lo = Math.min(lo, ratio);
+			hi = Math.max(hi, ratio);
+		}
+		this.spread = hi / lo;
+		this.rounding = 1 + 64 * Number.EPSILON * (this.longest + 1);
+		if (this.upper(this.cutoff) >= floor) return false;
+		if (!added.length) return true;
+		for (const row of added) this.setBaseNorm(row);
+		const sum = new Float64Array(this.slots.length);
+		for (const row of added) {
+			this.appendCandidates(row, sum);
+			if (this.candidates.length + this.edits.length > WORD_CACHE_MAX_PAIRS) return false;
+			yield;
+		}
+		return true;
+	}
+
+	private appendCandidates(row: AuditWordRow, sum: Float64Array): void {
+		const { slots, cutoff, version } = this;
+		const safeFloor = cutoff - 1e-9;
+		// A pair sharing only skipped words scores at most sqrt(skippedWeight) / row.baseNorm.
+		const skipLimit = (safeFloor * row.baseNorm) ** 2;
+		const common = this.n / 64;
+		let skipped = 0;
+		for (const p of row.postings) {
+			const w = p.baseWeight;
+			if (safeFloor > 0 && p.df > common && skipped + w < skipLimit) {
+				skipped += w;
+				continue;
+			}
+			if (p.original) spreadWordWeight(sum, p.original, 0, w);
+			if (p.inserted) for (const other of p.inserted) sum[other.slot] += w;
+		}
+		for (let slot = 0; slot < slots.length; slot++) {
+			let dot = sum[slot];
+			if (!dot) continue;
+			sum[slot] = 0;
+			const other = slots[slot];
+			const j = other.at;
+			if (j < 0 || other === row || (other.created === version && j < row.at)) continue;
+			const norm = row.baseNorm * other.baseNorm;
+			if (dot + skipped < safeFloor * norm) continue;
+			const a = row.at < j ? row : other;
+			const b = a === row ? other : row;
+			if (skipped || row.postings.length > other.postings.length || (row.postings.length === other.postings.length && a !== row))
+				dot = this.dot(a, b, true);
+			const base = dot / norm;
+			if (base >= cutoff) this.edits.push({ a, b, base, score: 0, epoch: 0, scored: 0, first: a });
+		}
+	}
+
+	private upper(score: number): number {
+		// Maximize shared weights by hi and exclusive weights by lo. If x and y are the
+		// old shared fractions, x + y >= 2 sqrt(xy) = 2 score; expanding the denominator
+		// gives k*score / (1 + (k-1)*score), k = hi/lo. Pad the bound for rounding.
+		return this.rounding * (this.spread * score / (1 + (this.spread - 1) * score));
+	}
+
+	*pairs(floor: number, min: number | undefined, limit?: number): Generator<void, AuditPair[], void> {
+		const out: AuditPair[] = [];
+		// The sorted reference pairs seed the cutoff for the unsorted pairs added since then.
+		for (const list of [this.candidates, this.edits]) {
+			for (let k = 0; k < list.length; k++) {
+				if (k % 2048 === 2047) yield;
+				const p = list[k];
+				const last = limit === out.length ? out[out.length - 1] : undefined;
+				if (this.upper(p.base) < (last?.score ?? floor)) {
+					if (list === this.candidates) break;
+					continue;
+				}
+				if (p.a.at < 0 || p.b.at < 0) continue;
+				const a = p.a.at < p.b.at ? p.a : p.b;
+				const b = a === p.a ? p.b : p.a;
+				if (p.epoch !== this.weightEpoch || p.scored < a.changed || p.scored < b.changed ||
+					(p.first !== a && a.postings.length === b.postings.length)) {
+					p.score = this.score(a.at, b.at);
+					p.epoch = this.weightEpoch;
+					p.scored = this.version;
+					p.first = a;
+				}
+				if (p.score < floor || !this.isSimilar(a.at, b.at, p.score, min)) continue;
+				if (last && (p.score < last.score || (p.score === last.score && (a.at > last.i || (a.at === last.i && b.at >= last.j))))) continue;
+				const pair = { i: a.at, j: b.at, score: p.score };
+				if (limit !== undefined) {
+					let at = out.length;
+					while (at && auditScoreOrder(pair, out[at - 1]) < 0) at--;
+					out.splice(at, 0, pair);
+					if (out.length > limit) out.pop();
+				} else out.push(pair);
+			}
+		}
+		if (limit === undefined) out.sort(pairOrder);
+		return out;
+	}
+}
+
+/** Word candidates of the most recent frozen corpus, see `AuditOptions.words`. */
 export class WordPairCache {
-	/** @internal */ lessons: Lesson[] = [];
-	/** @internal */ floor = Infinity;
-	/** @internal */ model?: SimilarityModel;
-	/** @internal */ pairs: { i: number; j: number; score: number }[] = [];
+	/** @internal */ index?: AuditWordIndex;
+	/** @internal */ busy = false;
+	private revisions = new WeakMap<AuditLesson, WeakMap<AuditLesson, string>>();
+	private revisionCount = 0;
+
+	/** @internal */
+	rev(a: AuditLesson, b: AuditLesson): string {
+		if (!Object.isFrozen(a.lesson) || !Object.isFrozen(b.lesson)) return pairRev(a, b);
+		const hits = this.revisions.get(a);
+		const hit = hits?.get(b) ?? this.revisions.get(b)?.get(a);
+		if (hit !== undefined) return hit;
+		const value = pairRev(a, b);
+		if (this.revisionCount === 4096) {
+			this.revisions = new WeakMap();
+			this.revisionCount = 0;
+			return value;
+		}
+		const pairs = hits ?? new WeakMap<AuditLesson, string>();
+		if (!hits) this.revisions.set(a, pairs);
+		pairs.set(b, value);
+		this.revisionCount++;
+		return value;
+	}
+}
+
+type AuditNote = { bytes: number; all: AuditLesson[]; newest: string | undefined; frozenLessons: boolean };
+const auditNoteMemo = new WeakMap<Note, AuditNote>();
+
+function auditNoteOf(note: Note): AuditNote {
+	const hit = auditNoteMemo.get(note);
+	if (hit) return hit;
+	const all = note.lessons.map((lesson) => ({ topic: note.topic, lesson }));
+	const bytes = Buffer.byteLength(serializeNote(note));
+	const newest = isProjectTopic(note.topic) || !all.length || all.length > TIDY_SMALL_COUNT
+		? undefined
+		: note.lessons.map((l) => lessonDate(l.meta)).sort().at(-1) ?? "";
+	const frozenLessons = note.lessons.every(Object.isFrozen);
+	const entry = { all, bytes, newest, frozenLessons };
+	if (Object.isFrozen(note) && Object.isFrozen(note.frontExtra) && Object.isFrozen(note.lessons) && frozenLessons)
+		auditNoteMemo.set(note, entry);
+	return entry;
 }
 
 function* auditSteps(notes: readonly Note[], now: Date, opts: AuditOptions): Generator<void, Finding[], void> {
+	const shared = opts.words?.busy ? undefined : opts.words;
+	if (shared) shared.busy = true;
+	try {
+		return yield* auditFindings(notes, now, opts, shared);
+	} finally {
+		if (shared) shared.busy = false;
+	}
+}
+
+function* auditFindings(notes: readonly Note[], now: Date, opts: AuditOptions, shared?: WordPairCache): Generator<void, Finding[], void> {
 	const out: Finding[] = [];
+	const all: AuditLesson[] = [];
+	const noteDetails: AuditNote[] | undefined = shared ? [] : undefined;
+	let frozen = true;
 	for (const n of notes) {
-		const bytes = Buffer.byteLength(serializeNote(n));
+		const detail = noteDetails ? auditNoteOf(n) : undefined;
+		const bytes = detail?.bytes ?? Buffer.byteLength(serializeNote(n));
 		if (bytes > NOTE_WARN_BYTES) out.push({ kind: "big", topic: n.topic, bytes, count: n.lessons.length });
+		if (detail) {
+			noteDetails!.push(detail);
+			frozen &&= detail.frozenLessons;
+			for (const item of detail.all) all.push(item);
+		} else {
+			for (const lesson of n.lessons) all.push({ topic: n.topic, lesson });
+		}
 	}
 	yield;
-	const all = notes.flatMap((n) => n.lessons.map((lesson) => ({ topic: n.topic, lesson })));
 	// A pair can only be similar from the weaker of the two word conditions on.
 	const floor = Math.min(opts.score ?? SIMILAR_SCORE, SIMILAR_WEAK_SCORE);
-	const shared = opts.words;
-	let model: SimilarityModel;
-	let candidates: { i: number; j: number; score: number }[];
-	if (shared?.model && shared.floor <= floor && shared.lessons.length === all.length && shared.lessons.every((l, i) => l === all[i].lesson)) {
-		model = shared.model;
-		candidates = shared.pairs;
+	const max = opts.maxPairs ?? TIDY_MAX_PAIRS;
+	let index: AuditWordIndex | undefined;
+	if (shared && floor > 0 && frozen) {
+		index = shared.index;
+		shared.index = undefined;
+		if (!index || !(yield* index.update(all, floor))) index = yield* AuditWordIndex.create(all, floor);
+		shared.index = index;
+	}
+	let model: SimilarityModel | AuditWordIndex;
+	let byWords: AuditPair[];
+	const topOnly = index && !opts.reviewed && Number.isInteger(max) && max > 0 && max <= 64 &&
+		(opts.meaningPairs ? !opts.meaningPairs.length : opts.vectors?.length !== all.length);
+	if (index) {
+		model = index;
+		byWords = yield* index.pairs(floor, opts.score, topOnly ? max : undefined);
 	} else {
 		model = yield* SimilarityModel.build(all.map((x) => x.lesson));
-		candidates = yield* model.scoredPairs(floor);
-		if (shared) Object.assign(shared, { lessons: all.map((x) => x.lesson), floor, model, pairs: candidates });
-	}
-	const byWords: { i: number; j: number; score: number }[] = [];
-	for (const [at, pair] of candidates.entries()) {
-		if (model.isSimilar(pair.i, pair.j, pair.score, opts.score)) byWords.push(pair);
-		if (at % 2048 === 2047) yield;
+		const candidates = yield* model.scoredPairs(floor);
+		byWords = [];
+		for (const [at, pair] of candidates.entries()) {
+			if (model.isSimilar(pair.i, pair.j, pair.score, opts.score)) byWords.push(pair);
+			if (at % 2048 === 2047) yield;
+		}
 	}
 	yield;
 	const byMeaning = opts.meaningPairs ?? (opts.vectors?.length === all.length ? yield* closestPairSteps(opts.vectors, MEANING_PAIR_COS, opts.neighbors) : []);
@@ -2560,7 +3031,7 @@ function* auditSteps(notes: readonly Note[], now: Date, opts: AuditOptions): Gen
 			a: { topic: a.topic, title: a.lesson.title },
 			b: { topic: b.topic, title: b.lesson.title },
 			score: wordScores.get(key) ?? model.score(i, j),
-			rev: pairRev(a, b),
+			rev: shared ? shared.rev(a, b) : pairRev(a, b),
 			...(cos === undefined ? {} : { meaning: cos }),
 		};
 	};
@@ -2572,7 +3043,6 @@ function* auditSteps(notes: readonly Note[], now: Date, opts: AuditOptions): Gen
 	for (let k = 0; k < Math.max(wordsOnly.length, meaningOnly.length); k++)
 		for (const p of [wordsOnly[k], meaningOnly[k]]) if (p) ordered.push(p);
 	let fresh = 0;
-	const max = opts.maxPairs ?? TIDY_MAX_PAIRS;
 	for (const [at, p] of ordered.entries()) {
 		// Without reviewed pairs to keep, nothing past the shown ones is needed.
 		if (!opts.reviewed && fresh >= max) break;
@@ -2584,11 +3054,14 @@ function* auditSteps(notes: readonly Note[], now: Date, opts: AuditOptions): Gen
 		}
 		if (at % 256 === 255) yield;
 	}
-	for (const n of notes) {
+	for (let i = 0; i < notes.length; i++) {
+		const n = notes[i];
 		// A note kept only for its hand-written intro or frontmatter has no lessons to move.
-		if (isProjectTopic(n.topic) || !n.lessons.length || n.lessons.length > TIDY_SMALL_COUNT) continue;
-		const newest = n.lessons.map((l) => lessonDate(l.meta)).sort().at(-1) ?? "";
-		if (!newest || daysBetween(newest, now) >= TIDY_SMALL_AGE_DAYS) out.push({ kind: "small", topic: n.topic, count: n.lessons.length, newest });
+		const newest = noteDetails ? noteDetails[i].newest :
+			isProjectTopic(n.topic) || !n.lessons.length || n.lessons.length > TIDY_SMALL_COUNT ? undefined :
+			n.lessons.map((l) => lessonDate(l.meta)).sort().at(-1) ?? "";
+		if (newest !== undefined && (!newest || daysBetween(newest, now) >= TIDY_SMALL_AGE_DAYS))
+			out.push({ kind: "small", topic: n.topic, count: n.lessons.length, newest });
 	}
 	return out;
 }

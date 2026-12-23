@@ -7,9 +7,10 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { endianness } from "node:os";
 import * as path from "node:path";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { agentDir } from "./host.ts";
 import { EMBEDDING_MISSING, type EmbeddingApi, type EmbeddingInfo } from "./embedding-link.ts";
 import { type LockFile, tryLockFile, withFileLockSync } from "./lockfile.ts";
+import { registerOwnedVector } from "./neighbors.ts";
 import {
 	type Lesson, type Note, REFERENCE_NOTICE, type SearchAnswer, SEARCH_LEGACY_LIMIT, SEARCH_MAX_BYTES, readNotesShared, requestedSearchLimit, searchLessonsDetail, searchLimit, searchTopic, show, truncateBytes, wholeBlocks,
 } from "./lessons.ts";
@@ -45,18 +46,19 @@ export interface LessonDoc {
 	key: string;
 }
 
-const lessonDocMemo = new WeakMap<Lesson, { model: string; docFormat: string; doc: LessonDoc }>();
+const noteDocMemo = new WeakMap<Note, { model: string; docFormat: string; docs: LessonDoc[] }>();
 
 export function lessonDocs(notes: readonly Note[], { model, docFormat }: Pick<EmbeddingInfo, "model" | "docFormat">): LessonDoc[] {
 	const docs: LessonDoc[] = [];
-	for (const { topic, lessons } of notes) {
+	for (const note of notes) {
+		const hit = noteDocMemo.get(note);
+		if (hit?.model === model && hit.docFormat === docFormat) {
+			for (const doc of hit.docs) docs.push(doc);
+			continue;
+		}
+		const { topic, lessons } = note;
+		const prepared: LessonDoc[] | undefined = Object.isFrozen(note) && Object.isFrozen(lessons) && lessons.every(Object.isFrozen) ? [] : undefined;
 		for (const lesson of lessons) {
-			const frozen = Object.isFrozen(lesson);
-			const hit = frozen ? lessonDocMemo.get(lesson) : undefined;
-			if (hit && hit.model === model && hit.docFormat === docFormat && hit.doc.topic === topic) {
-				docs.push(hit.doc);
-				continue;
-			}
 			const doc: LessonDoc = {
 				topic,
 				lesson,
@@ -64,9 +66,10 @@ export function lessonDocs(notes: readonly Note[], { model, docFormat }: Pick<Em
 				text: `${topic}\n${lesson.body}`,
 				key: sha(JSON.stringify([model, docFormat, lesson.title, topic, lesson.body])),
 			};
-			if (frozen) lessonDocMemo.set(lesson, { model, docFormat, doc: Object.freeze(doc) });
+			if (prepared) prepared.push(Object.freeze(doc));
 			docs.push(doc);
 		}
+		if (prepared) noteDocMemo.set(note, { model, docFormat, docs: prepared });
 	}
 	return docs;
 }
@@ -83,7 +86,7 @@ interface CacheFile {
 }
 
 export function cacheBase(dir: string): string {
-	return path.join(getAgentDir(), "cache", "autolearn-embeddings", sha(dir));
+	return path.join(agentDir(), "cache", "autolearn-embeddings", sha(dir));
 }
 const cacheFile = (dir: string) => `${cacheBase(dir)}.json`;
 
@@ -92,13 +95,14 @@ const toB64 = (v: Float32Array) => {
 	const buf = Buffer.from(v.buffer, v.byteOffset, v.byteLength);
 	return (LITTLE_ENDIAN ? buf : Buffer.from(buf).swap32()).toString("base64");
 };
-const fromB64 = (s: string, dim: number): Float32Array | undefined => {
+const fromB64 = (s: string, dim: number, previous?: Float32Array): Float32Array | undefined => {
 	const buf = Buffer.from(s, "base64");
 	if (buf.length !== dim * 4) return undefined;
-	const out = new Float32Array(dim);
 	if (!LITTLE_ENDIAN) buf.swap32();
+	if (previous && buf.equals(Buffer.from(previous.buffer, previous.byteOffset, previous.byteLength))) return previous;
+	const out = new Float32Array(dim);
 	new Uint8Array(out.buffer).set(buf);
-	return out;
+	return registerOwnedVector(out);
 };
 
 const fits = (c: CacheFile, info: EmbeddingInfo) => c.version === 1 && c.model === info.model && c.dim === info.dim && c.docFormat === info.docFormat;
@@ -127,22 +131,26 @@ const stampOf = (file: string): { stamp: string; settled: boolean } | undefined 
 	}
 };
 
+/** The caller owns its map, but the vectors are shared and must not be changed. */
+export function readVectorCache(dir: string, info: EmbeddingInfo, readOnly = false): Map<string, Float32Array> {
+	return new Map(readSharedVectorCache(dir, info, readOnly));
+}
+
 /**
  * The cached vectors by key. A cache written for another model, dimension or document format is
  * dropped (deleted unless `readOnly`), so nothing built with the old setup is ever compared with a new query.
- * The map is the caller's own; the vectors in it are shared and must not be changed.
  */
-export function readVectorCache(dir: string, info: EmbeddingInfo, readOnly = false): Map<string, Float32Array> {
+function readSharedVectorCache(dir: string, info: EmbeddingInfo, readOnly = false): ReadonlyMap<string, Float32Array> {
 	const file = cacheFile(dir);
 	const seen = stampOf(file);
 	const hit = decoded.get(file);
-	if (hit && seen?.stamp === hit.stamp) {
-		if (hit.model === info.model && hit.dim === info.dim && hit.docFormat === info.docFormat) {
-			decoded.delete(file);
-			decoded.set(file, hit);
-			return new Map(hit.vectors);
-		}
-	} else if (hit) decoded.delete(file);
+	const compatible = hit && hit.model === info.model && hit.dim === info.dim && hit.docFormat === info.docFormat ? hit : undefined;
+	if (compatible && seen?.stamp === compatible.stamp) {
+		decoded.delete(file);
+		decoded.set(file, compatible);
+		return compatible.vectors;
+	}
+	if (hit && seen?.stamp !== hit.stamp) decoded.delete(file);
 	const c = readCacheFile(file);
 	const out = new Map<string, Float32Array>();
 	if (!c) return out;
@@ -151,13 +159,13 @@ export function readVectorCache(dir: string, info: EmbeddingInfo, readOnly = fal
 		return out;
 	}
 	for (const [k, v] of Object.entries(c.vectors)) {
-		const vec = typeof v === "string" ? fromB64(v, info.dim) : undefined;
+		const vec = typeof v === "string" ? fromB64(v, info.dim, compatible?.vectors.get(k)) : undefined;
 		if (vec) out.set(k, vec);
 	}
 	// The stamp was taken before the read: a file replaced meanwhile only makes the next call read again.
 	if (seen?.settled) {
 		decoded.delete(file);
-		decoded.set(file, { stamp: seen.stamp, model: info.model, dim: info.dim, docFormat: info.docFormat, vectors: new Map(out) });
+		decoded.set(file, { stamp: seen.stamp, model: info.model, dim: info.dim, docFormat: info.docFormat, vectors: out });
 		for (const k of decoded.keys()) {
 			if (decoded.size <= DECODED_MAX) break;
 			decoded.delete(k);
@@ -262,7 +270,7 @@ function startBuild(dir: string, first: EmbeddingInfo, getEmbedding: () => Embed
 				pending.clear();
 			}
 		};
-		const loadHave = () => new Set(readVectorCache(dir, info).keys());
+		const loadHave = () => readSharedVectorCache(dir, info);
 		const keep = new Set<string>();
 		const todo: LessonDoc[] = [];
 		let next = 0;
@@ -335,19 +343,35 @@ function startBuild(dir: string, first: EmbeddingInfo, getEmbedding: () => Embed
 
 // ---------------------------------------------------------------- tidy
 
-/** What `tidyVectors` found: one vector per lesson of `notes`, or why there are none. */
+/** What `tidyVectors` found: one read-only vector per lesson of `notes`, or why there are none. */
 export type TidyVectors = { vectors: Float32Array[] } | { reason: string };
 
-/** `tidyVectors` from the cache alone, without contacting the server; undefined unless every lesson has a vector. */
+/** `tidyVectors` from the cache alone; undefined unless every lesson has a vector. Do not mutate the rows. */
 export function cachedTidyVectors(dir: string, notes: readonly Note[], info: EmbeddingInfo | undefined): Float32Array[] | undefined {
 	if (!info) return undefined;
 	try {
-		const vectors = readVectorCache(dir, info, true);
-		const out = lessonDocs(notes, info).map((d) => vectors.get(d.key));
-		return out.every((v) => v) ? (out as Float32Array[]) : undefined;
+		const vectors = readSharedVectorCache(dir, info, true);
+		const out: Float32Array[] = [];
+		for (const { key } of lessonDocs(notes, info)) {
+			const vector = vectors.get(key);
+			if (!vector) return undefined;
+			out.push(vector);
+		}
+		return out;
 	} catch {
 		return undefined;
 	}
+}
+
+function prepareVectors(docs: LessonDoc[], cache: ReadonlyMap<string, Float32Array>) {
+	const vectors: Float32Array[] = [];
+	const missing: LessonDoc[] = [];
+	for (const doc of docs) {
+		const vector = cache.get(doc.key);
+		if (vector) vectors.push(vector);
+		else missing.push(doc);
+	}
+	return { vectors, missing };
 }
 
 /**
@@ -384,8 +408,8 @@ export async function tidyVectors(
 		}
 		if (!info) return { reason: api.statusLine() };
 		const docs = lessonDocs(notes, info);
-		const vectors = readVectorCache(dir, info);
-		const missing = docs.filter((d) => !vectors.has(d.key));
+		const cached = readSharedVectorCache(dir, info);
+		const { vectors, missing } = prepareVectors(docs, cached);
 		if (missing.length && !opts.wait) {
 			startBuild(dir, info, opts.embedding, opts.blocked);
 			return { reason: `교훈 ${missing.length}개의 벡터가 아직 없음` };
@@ -397,14 +421,14 @@ export async function tidyVectors(
 			if (!r) return { reason: api.statusLine() };
 			if (r.info.model !== info.model || r.info.dim !== info.dim || r.info.docFormat !== info.docFormat) return { reason: "서버의 모델이 도중에 바뀜" };
 			const added = new Map(missing.map((d, i) => [d.key, r.vectors[i]] as const));
-			for (const [k, v] of added) vectors.set(k, v);
 			try {
 				writeVectors(dir, info, added);
 			} catch {
 				// The vectors are in hand; the next search or build saves them.
 			}
+			return { vectors: docs.map((d) => added.get(d.key) ?? cached.get(d.key)!) };
 		}
-		return { vectors: docs.map((d) => vectors.get(d.key)!) };
+		return { vectors };
 	} catch (e: any) {
 		return { reason: `오류: ${e?.message ?? e}` };
 	}
@@ -486,10 +510,10 @@ async function semanticAnswer(
 
 	const topic = searchTopic(q.topic);
 	const docs = lessonDocs(readNotesShared(dir), query.info);
-	const scoped = docs.filter((d) => !topic || d.topic === topic || d.topic.startsWith(`${topic}/`));
+	const scoped = topic ? docs.filter((d) => d.topic === topic || d.topic.startsWith(`${topic}/`)) : docs;
 	if (!scoped.length) return lexical("검색할 교훈이 없음");
-	const vectors = readVectorCache(dir, query.info, !!opts.child);
-	const missing = scoped.filter((d) => !vectors.has(d.key));
+	const cached = readSharedVectorCache(dir, query.info, !!opts.child);
+	let { vectors, missing } = prepareVectors(scoped, cached);
 	if (missing.length) {
 		if (opts.child) return lexical(`교훈 ${missing.length}개의 벡터가 캐시에 없음 (하위 에이전트는 벡터를 만들지 않음)`);
 		const background = (why: string) => {
@@ -513,7 +537,7 @@ async function semanticAnswer(
 		}
 		if (r.info.model !== query.info.model || r.info.dim !== query.info.dim || r.info.docFormat !== query.info.docFormat) return lexical("서버의 모델이 도중에 바뀜");
 		const added = new Map(missing.map((d, i) => [d.key, r.vectors[i]] as const));
-		for (const [k, v] of added) vectors.set(k, v);
+		vectors = scoped.map((d) => added.get(d.key) ?? cached.get(d.key)!);
 		try {
 			// Wait for the cache lock only as long as this search's budget lasts, never past it.
 			const budgetLeft = timeoutMs - (Date.now() - t0);
@@ -525,7 +549,7 @@ async function semanticAnswer(
 	const limit = searchLimit(q.limit);
 	// One ranking serves both the answer and the old-default size: the best k are a prefix of the best max(k, SEARCH_LEGACY_LIMIT).
 	const noLimit = requestedSearchLimit(q.limit) === null;
-	const ranked = api.topK(query.vectors[0], scoped.map((d) => vectors.get(d.key)!), noLimit ? Math.max(limit, SEARCH_LEGACY_LIMIT) : limit);
+	const ranked = api.topK(query.vectors[0], vectors, noLimit ? Math.max(limit, SEARCH_LEGACY_LIMIT) : limit);
 	const render = (n: number): { text: string; returned: number } => {
 		const top = ranked.slice(0, n);
 		const head = `검색 방식: 의미 검색 (${query.info.model}) · 교훈 ${scoped.length}개 중 ${top.length}개 표시`;

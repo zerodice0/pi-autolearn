@@ -17,9 +17,39 @@ export const MEANING_PAIR_COS = 0.88;
 
 type MeaningPair = { i: number; j: number; cos: number };
 
+type RowMemo = { norm?: number; hash?: string };
+const ownedRows = new WeakMap<ArrayLike<number>, RowMemo>();
+
+/** The caller owns this vector and will only share it with readers. Never register mutable inputs. */
+export function registerOwnedVector(vector: Float32Array): Float32Array {
+	if (!ownedRows.has(vector)) ownedRows.set(vector, {});
+	return vector;
+}
+
+function rowNorm(v: ArrayLike<number>, d: number): number {
+	let s = 0;
+	for (let k = 0; k < d; k++) s += v[k] * v[k];
+	return Math.sqrt(s) || 1;
+}
+
+function writeUnit(v: ArrayLike<number>, norm: number, out: Float32Array, at: number, d: number): void {
+	for (let k = 0; k < d; k++) out[at + k] = v[k] / norm;
+}
+
+/** The same rounded components and sum as `rowDot`, without materializing the second unit row. */
+function sparseDot(a: Float32Array, b: ArrayLike<number>, norm: number | undefined, d: number): number {
+	let s = 0;
+	if (norm === undefined) {
+		for (let k = 0; k < d; k++) s += a[k] * b[k];
+	} else {
+		for (let k = 0; k < d; k++) s += a[k] * Math.fround(b[k] / norm);
+	}
+	return s;
+}
+
 /** What `closestPairs` keeps between calls: a hash of each unit vector and its closest partner. */
 export class NeighborCache {
-	/** @internal */ state?: { dim: number; rows: string[]; bestJ: Int32Array; bestCos: Float64Array };
+	/** @internal */ state?: { dim: number; rows: string[]; bestJ: Int32Array; bestCos: Float64Array; order?: RowMemo[] };
 	/** @internal */ dirty = false;
 }
 
@@ -108,6 +138,35 @@ function dot2x2(u: Float32Array, a0: number, a1: number, b0: number, b1: number,
 	out[3] = s11;
 }
 
+/** Sets every entry of `match` outside one longest increasing run of its nonnegative entries to -1; returns how many. */
+function keepOrdered(match: Int32Array): number {
+	// tails[k]: the position ending the best run of length k + 1; before[r]: the position preceding r in its run.
+	const tails: number[] = [];
+	const before = new Int32Array(match.length).fill(-1);
+	for (let r = 0; r < match.length; r++) {
+		if (match[r] < 0) continue;
+		let lo = 0;
+		let hi = tails.length;
+		while (lo < hi) {
+			const mid = (lo + hi) >>> 1;
+			if (match[tails[mid]] < match[r]) lo = mid + 1;
+			else hi = mid;
+		}
+		if (lo) before[r] = tails[lo - 1];
+		tails[lo] = r;
+	}
+	let keep = tails.at(-1) ?? -1;
+	let dropped = 0;
+	for (let r = match.length - 1; r >= 0; r--) {
+		if (r === keep) keep = before[r];
+		else if (match[r] >= 0) {
+			match[r] = -1;
+			dropped++;
+		}
+	}
+	return dropped;
+}
+
 /**
  * The closest other vector of each vector: the highest cosine, the lowest index when several are equal.
  * Yields now and then so a caller can give the event loop a turn. With a `cache` from an earlier call, only
@@ -116,6 +175,15 @@ function dot2x2(u: Float32Array, a0: number, a1: number, b0: number, b1: number,
 function* closestSteps(vectors: ArrayLike<number>[], cache?: NeighborCache): Generator<void, { bestJ: Int32Array; bestCos: Float64Array }, void> {
 	const n = vectors.length;
 	const d = vectors[0]?.length ?? 0;
+	const prev = cache?.state;
+	const comparable = prev && prev.dim === d ? prev : undefined;
+	const sameSize = comparable?.rows.length === n ? comparable : undefined;
+	const previousOrder = sameSize?.order;
+	if (previousOrder && n) {
+		let i = 0;
+		while (i < n && ownedRows.get(vectors[i]) === previousOrder[i]) i++;
+		if (i === n) return sameSize;
+	}
 	if (!n || vectors.some((v) => v.length !== d)) {
 		const bestJ = new Int32Array(n).fill(-1);
 		const bestCos = new Float64Array(n).fill(-Infinity);
@@ -142,33 +210,60 @@ function* closestSteps(vectors: ArrayLike<number>[], cache?: NeighborCache): Gen
 		if (cache) cache.state = undefined;
 		return { bestJ, bestCos };
 	}
-	const unit = new Float32Array(n * d);
-	for (let i = 0; i < n; i++) {
-		const v = vectors[i];
-		let s = 0;
-		for (let k = 0; k < d; k++) s += v[k] * v[k];
-		const norm = Math.sqrt(s) || 1;
-		for (let k = 0; k < d; k++) unit[i * d + k] = v[k] / norm;
-		if (i % 256 === 255) yield;
-	}
-	const prev = cache?.state;
+	let unit: Float32Array | undefined;
+	// Keep this call's snapshot of unregistered inputs; it must not outlive the call.
+	let volatileRows: (Float32Array | undefined)[] | undefined;
 	let rows: string[] | undefined;
+	// The memo objects identify rows without keeping the vectors (or their backing buffers) alive.
+	let order: RowMemo[] | undefined;
 	if (cache) {
-		const bytes = new Uint8Array(unit.buffer);
-		const width = d * Float32Array.BYTES_PER_ELEMENT;
-		const sameSize = prev?.dim === d && prev.rows.length === n ? prev : undefined;
+		order = [];
+		if (!comparable) unit = new Float32Array(n * d);
 		if (!sameSize) rows = [];
+		const width = d * Float32Array.BYTES_PER_ELEMENT;
+		let scratch: Float32Array | undefined;
 		for (let i = 0; i < n; i++) {
-			const row = hash("sha256", bytes.subarray(i * width, (i + 1) * width), "base64").slice(0, 22);
+			const v = vectors[i];
+			const memo = ownedRows.get(v);
+			if (memo) order?.push(memo);
+			else order = undefined;
+			let row = memo?.hash;
+			if (unit || row === undefined) {
+				const norm = memo?.norm ?? rowNorm(v, d);
+				const at = unit ? i * d : 0;
+				const target = unit ?? (memo ? scratch ??= new Float32Array(d) : new Float32Array(d));
+				writeUnit(v, norm, target, at, d);
+				if (!unit && !memo) (volatileRows ??= [])[i] = target;
+				if (row === undefined) {
+					row = hash("sha256", new Uint8Array(target.buffer, at * Float32Array.BYTES_PER_ELEMENT, width), "base64").slice(0, 22);
+					if (memo) (memo.norm = norm), (memo.hash = row);
+				}
+			}
 			if (!rows && sameSize && row !== sameSize.rows[i]) rows = sameSize.rows.slice(0, i);
 			rows?.push(row);
-			if (i % 512 === 511) yield;
+			if (i % 256 === 255) yield;
 		}
-		if (sameSize && !rows) return sameSize;
+		if (sameSize && !rows) {
+			sameSize.order = order;
+			return sameSize;
+		}
 	}
 	const bestJ = new Int32Array(n).fill(-1);
 	const bestCos = new Float64Array(n).fill(-Infinity);
 	const full = function* (): Generator<void, void, void> {
+		let matrix = unit;
+		if (!matrix) {
+			matrix = new Float32Array(n * d);
+			for (let i = 0; i < n; i++) {
+				const normalized = volatileRows?.[i];
+				if (normalized) matrix.set(normalized, i * d);
+				else {
+					const v = vectors[i];
+					writeUnit(v, ownedRows.get(v)?.norm ?? rowNorm(v, d), matrix, i * d, d);
+				}
+				if (i % 256 === 255) yield;
+			}
+		}
 		const consider = (i: number, j: number, dot: number) => {
 			if (dot > bestCos[i] || (dot === bestCos[i] && j < bestJ[i])) (bestJ[i] = j), (bestCos[i] = dot);
 			if (dot > bestCos[j] || (dot === bestCos[j] && i < bestJ[j])) (bestJ[j] = i), (bestCos[j] = dot);
@@ -181,30 +276,30 @@ function* closestSteps(vectors: ArrayLike<number>[], cache?: NeighborCache): Gen
 			for (let j0 = i0; j0 < n; j0 += T) {
 				const j1 = Math.min(j0 + T, n);
 				if (j0 === i0) {
-					for (let i = i0; i < i1; i++) for (let j = i + 1; j < j1; j++) consider(i, j, rowDot(unit, i * d, j * d, d));
+					for (let i = i0; i < i1; i++) for (let j = i + 1; j < j1; j++) consider(i, j, rowDot(matrix, i * d, j * d, d));
 				} else {
 					let i = i0;
 					for (; i + 1 < i1; i += 2) {
 						let j = j0;
 						for (; j + 1 < j1; j += 2) {
-							dot2x2(unit, i * d, (i + 1) * d, j * d, (j + 1) * d, d, out);
+							dot2x2(matrix, i * d, (i + 1) * d, j * d, (j + 1) * d, d, out);
 							consider(i, j, out[0]);
 							consider(i, j + 1, out[1]);
 							consider(i + 1, j, out[2]);
 							consider(i + 1, j + 1, out[3]);
 						}
 						for (; j < j1; j++) {
-							consider(i, j, rowDot(unit, i * d, j * d, d));
-							consider(i + 1, j, rowDot(unit, (i + 1) * d, j * d, d));
+							consider(i, j, rowDot(matrix, i * d, j * d, d));
+							consider(i + 1, j, rowDot(matrix, (i + 1) * d, j * d, d));
 						}
 					}
-					for (; i < i1; i++) for (let j = j0; j < j1; j++) consider(i, j, rowDot(unit, i * d, j * d, d));
+					for (; i < i1; i++) for (let j = j0; j < j1; j++) consider(i, j, rowDot(matrix, i * d, j * d, d));
 				}
 				yield;
 			}
 		}
 	};
-	// A move can change which equal cosine wins, so only reuse rows that stayed in order.
+	// A move can change which equal cosine wins, so a row that moved past others counts as removed and added again.
 	let match: Int32Array | undefined;
 	if (rows && prev && prev.dim === d && prev.rows.length) {
 		const old = new Map<string, number[]>();
@@ -227,7 +322,8 @@ function* closestSteps(vectors: ArrayLike<number>[], cache?: NeighborCache): Gen
 				last = o;
 			}
 		}
-		if (ordered && changed <= n / 4) match = m;
+		if (!ordered) changed += keepOrdered(m);
+		if (changed <= n / 4) match = m;
 	}
 	if (!match || !prev) yield* full();
 	else {
@@ -247,27 +343,30 @@ function* closestSteps(vectors: ArrayLike<number>[], cache?: NeighborCache): Gen
 		const redo = new Uint8Array(n);
 		for (const r of isNew) redo[r] = 1;
 		for (const r of dirty) redo[r] = 1;
-		for (const k of isNew) {
-			for (let i = 0; i < n; i++) {
-				if (i === k) continue;
-				const dot = rowDot(unit, k * d, i * d, d);
-				if (dot > bestCos[k]) (bestJ[k] = i), (bestCos[k] = dot);
-				// A row that is not recomputed below takes the new vector if it is closer (or as close, with the lower index).
-				if (!redo[i] && (dot > bestCos[i] || (dot === bestCos[i] && k < bestJ[i]))) (bestJ[i] = k), (bestCos[i] = dot);
+		if (isNew.length || dirty.length) {
+			const scratch = new Float32Array(d);
+			for (const group of [isNew, dirty]) {
+				for (const r of group) {
+					const normalized = volatileRows?.[r];
+					const v = vectors[r];
+					if (!normalized) writeUnit(v, ownedRows.get(v)!.norm!, scratch, 0, d);
+					const a = normalized ?? scratch;
+					for (let i = 0; i < n; i++) {
+						if (i === r) continue;
+						const b = volatileRows?.[i];
+						const w = vectors[i];
+						const dot = b ? sparseDot(a, b, undefined, d) : sparseDot(a, w, ownedRows.get(w)!.norm!, d);
+						if (dot > bestCos[r]) (bestJ[r] = i), (bestCos[r] = dot);
+						// Kept rows consider new candidates, preferring the lower index on a tie.
+						if (group === isNew && !redo[i] && (dot > bestCos[i] || (dot === bestCos[i] && r < bestJ[i]))) (bestJ[i] = r), (bestCos[i] = dot);
+					}
+					yield;
+				}
 			}
-			yield;
-		}
-		for (const r of dirty) {
-			for (let i = 0; i < n; i++) {
-				if (i === r) continue;
-				const dot = rowDot(unit, r * d, i * d, d);
-				if (dot > bestCos[r]) (bestJ[r] = i), (bestCos[r] = dot);
-			}
-			yield;
 		}
 	}
 	if (cache && rows) {
-		cache.state = { dim: d, rows, bestJ, bestCos };
+		cache.state = { dim: d, rows, bestJ, bestCos, order };
 		cache.dirty = true;
 	}
 	return { bestJ, bestCos };

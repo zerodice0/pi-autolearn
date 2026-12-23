@@ -10,6 +10,7 @@ import {
 	type EmbeddingInfo, type EmbeddingSettings, type EmbeddingStatus, type EmbedOptions,
 } from "../embedding-link.ts";
 import { readNotes, serializeNote, searchLessons, type Note } from "../lessons.ts";
+import { closestPairs, NeighborCache, registerOwnedVector } from "../neighbors.ts";
 import { cacheBase, cachedTidyVectors, INLINE_MAX, pendingBuild, searchLessonsSemantic, tidyVectors, writeVectors } from "../semantic.ts";
 
 const repo = path.resolve(import.meta.dir, "..");
@@ -417,6 +418,43 @@ test("child: a subagent child uses cached vectors and never embeds documents or 
 	await search(s.api, { query: "vehicle" }, { child: true });
 	expect(pendingBuild(dir)).toBeUndefined();
 	expect(fs.existsSync(`${cacheBase(dir)}.build.lock`)).toBe(false);
+});
+
+test("neighbors: owned rows keep the exact pairs through repeated calls and edits", () => {
+	let seed = 2327;
+	const random = () => (seed = Math.imul(seed, 1664525) + 1013904223 >>> 0) / 2 ** 32;
+	const row = () => registerOwnedVector(Float32Array.from({ length: 11 }, () => random() * 2 - 1));
+	const vectors = Array.from({ length: 30 }, row);
+	for (let i = 0; i < vectors.length; i += 2) vectors[i + 1] = registerOwnedVector(vectors[i].slice());
+	const cache = new NeighborCache();
+	const edits = [
+		(at: number) => { vectors[at] = row(); },
+		(at: number) => { vectors.splice(at, 0, registerOwnedVector(vectors[at].slice())); },
+		(at: number) => { vectors.splice(at, 1); },
+		(at: number, other: number) => { [vectors[at], vectors[other]] = [vectors[other], vectors[at]]; },
+	];
+	for (let round = 0; round < 48; round++) {
+		const min = round % 3 === 0 ? -1 : 0.88;
+		const expected = closestPairs(vectors, min);
+		expect(closestPairs(vectors, min, cache)).toEqual(expected);
+		expect(closestPairs(vectors.slice(), min, cache)).toEqual(expected);
+		const at = Math.floor(random() * vectors.length);
+		const other = Math.floor(random() * vectors.length);
+		edits[round < edits.length ? round : Math.floor(random() * edits.length)](at, other);
+	}
+});
+
+test("neighbors: a changed unregistered row is not mistaken for an unchanged input", () => {
+	const vectors = [
+		registerOwnedVector(Float32Array.of(1, 0)),
+		Float32Array.of(1, 0),
+		registerOwnedVector(Float32Array.of(0, 1)),
+		registerOwnedVector(Float32Array.of(-1, 0)),
+	];
+	const cache = new NeighborCache();
+	expect(closestPairs(vectors, 0.88, cache)).toEqual([{ i: 0, j: 1, cos: 1 }]);
+	vectors[1].set([0, 1]);
+	expect(closestPairs(vectors, 0.88, cache)).toEqual([{ i: 1, j: 2, cos: 1 }]);
 });
 
 // ---------------------------------------------------------------- wiring in index.ts

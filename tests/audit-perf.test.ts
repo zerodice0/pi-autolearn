@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import {
 	NOTE_WARN_BYTES, SIMILAR_SCORE, SIMILAR_WEAK_SCORE, SimilarityModel, WordPairCache, auditLessons, auditLessonsAsync,
-	noteCacheBytesHeld, parseNote, readNotes, serializeNote, type Lesson, type Note,
+	findingKey, noteCacheBytesHeld, parseNote, readNotes, serializeNote, type Lesson, type Note,
 } from "../lessons.ts";
 import { NeighborCache, closestPairs, closestPairsAsync, loadNeighbors, saveNeighbors } from "../neighbors.ts";
 import { readVectorCache, writeVectors } from "../semantic.ts";
@@ -262,6 +262,90 @@ test("auditLessons: same findings as the pairwise word loop, with and without a 
 	expect(auditLessons(notes, new Date(2026, 5, 1), { words: strict })).toEqual(auditLessons(notes, new Date(2026, 5, 1)));
 });
 const words_ = ["zzzedit"];
+
+test("auditLessons: frozen word candidates stay exact across a sequence of edits and depths", () => {
+	const random = rng(98123);
+	const pick = (n: number) => Math.floor(random() * n);
+	const frozenNote = (topic: string, ls: Lesson[]): Note => {
+		const note = noteOf(topic, ls);
+		Object.freeze(note.frontExtra);
+		Object.freeze(note.lessons);
+		return Object.freeze(note);
+	};
+	const corpus = (seed: number) => {
+		const ls = lessons(100, seed).map((lesson) => Object.freeze(lesson));
+		return Array.from({ length: 10 }, (_, i) => frozenNote(`topic-${i}`, ls.slice(i * 10, i * 10 + 10)));
+	};
+	let notes = corpus(91);
+	const cache = new WordPairCache();
+	const now = new Date(2026, 5, 1);
+	let reviewed = new Set<string>();
+	for (let step = 0; step < 300; step++) {
+		const at = pick(notes.length);
+		const from = notes[at];
+		const copy = from.lessons.slice();
+		const i = pick(copy.length);
+		const other = (at + 1 + pick(notes.length - 1)) % notes.length;
+		const word = words[pick(words.length)];
+		switch (step % 12) {
+			case 0:
+				copy.push(Object.freeze({ title: `${word} ${step}`, meta: "", body: `${copy[i]?.body ?? ""} ${word}` }));
+				break;
+			case 1:
+			case 2:
+			case 7:
+			case 10:
+				if (copy[i]) copy[i] = Object.freeze({ ...copy[i], body: step % 2 ? `${copy[i].body} ${word}` : copy[i].body.replace(/\S+/, word) });
+				break;
+			case 3:
+				copy.splice(i, 1);
+				break;
+			case 4:
+				if (copy[i]) notes[other] = frozenNote(notes[other].topic, [...notes[other].lessons, ...copy.splice(i, 1)]);
+				break;
+			case 5:
+				copy.reverse();
+				break;
+			case 6:
+				notes.reverse();
+				expect(auditLessons(notes, now, { words: cache })).toEqual(auditLessons(notes, now));
+				notes.reverse();
+				break;
+			case 8:
+				if (copy[i]) copy.push(copy[i]); // A second occurrence counts again toward df.
+				break;
+			case 9:
+				notes = corpus(pick(10_000)); // Another vault, or a bulk rewrite.
+				break;
+			case 11:
+				// An on-disk edit reparses all the lesson objects, not just the changed one.
+				for (let j = 0; j < copy.length; j++) copy[j] = Object.freeze({ ...copy[j], meta: j === i ? "2026-05-31" : copy[j].meta });
+				break;
+		}
+		if (notes[at] === from) notes[at] = frozenNote(from.topic, copy);
+		const score = step % 7 === 0 ? 0.25 : step % 17 === 0 ? 0.18 : undefined;
+		const opts = step % 3 === 0 ? { maxPairs: 10_000, score, meaningPairs: [{ i: 1, j: 2, cos: 0.9 }] } :
+			step % 5 === 0 ? { maxPairs: 1, score, reviewed } : { score };
+		const expected = auditLessons(notes, now, opts);
+		expect(auditLessons(notes, now, { ...opts, words: cache })).toEqual(expected);
+		reviewed = new Set(expected.filter((finding) => finding.kind === "similar").slice(0, 4).map(findingKey));
+	}
+});
+
+test("auditLessons: a shared word cache never remembers mutable content", () => {
+	const a = { title: "apple banana", body: "orange lemon", meta: "" };
+	const b = Object.freeze({ ...a });
+	const note = noteOf("fruit", [a, b]);
+	Object.freeze(note.lessons);
+	Object.freeze(note.frontExtra);
+	Object.freeze(note);
+	const words = new WordPairCache();
+	const now = new Date(2026, 5, 1);
+	expect(auditLessons([note], now, { words })).toEqual(auditLessons([note], now));
+	a.title = "kiwi mango";
+	a.body = "cherry plum";
+	expect(auditLessons([note], now, { words })).toEqual(auditLessons([note], now));
+});
 
 test("auditLessonsAsync keeps the event loop turning during a long audit", async () => {
 	const ls = lessons(700, 5);
