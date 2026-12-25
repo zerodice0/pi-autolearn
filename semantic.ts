@@ -1,7 +1,7 @@
 /**
- * Semantic ranking for `lesson_search`: lessons are ranked by cosine similarity to the query when an
- * embedding server answers, and by the word match of `searchLessons` otherwise. The two are never
- * blended. Lesson vectors are cached per host outside the vault (the vault is synced between hosts).
+ * Hybrid ranking for `lesson_search`: combine normalized cosine similarity and BM25.
+ * Matching lessons without vectors use BM25 alone. When no vectors are available, the existing word
+ * search answers instead. Vectors are cached per host outside the synced vault.
  */
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
@@ -11,6 +11,7 @@ import { agentDir } from "./host.ts";
 import { EMBEDDING_MISSING, type EmbeddingApi, type EmbeddingInfo } from "./embedding-link.ts";
 import { type LockFile, tryLockFile, withFileLockSync } from "./lockfile.ts";
 import { registerOwnedVector } from "./neighbors.ts";
+import { rankHybridLessons } from "./hybrid-rank.ts";
 import {
 	type Lesson, type Note, REFERENCE_NOTICE, type SearchAnswer, SEARCH_LEGACY_LIMIT, SEARCH_MAX_BYTES, readNotesShared, requestedSearchLimit, searchLessonsDetail, searchLimit, searchTopic, show, truncateBytes, wholeBlocks,
 } from "./lessons.ts";
@@ -438,7 +439,9 @@ export async function tidyVectors(
 
 interface SemanticOptions {
 	child?: boolean;
-	/** In pi, pass a lookup so the background build can reconnect for each batch. */
+	/** omp subagents share the long-lived process and may start the background build. */
+	buildInChild?: boolean;
+	/** Pass a lookup so the background build can reconnect for each batch. */
 	embedding?: EmbeddingApi | (() => EmbeddingApi | undefined);
 	/** The vault's embedding use is switched off: nothing is sent, and the word search answers. */
 	blocked?: Blocked;
@@ -447,15 +450,14 @@ interface SemanticOptions {
 const lexicalHead = (reason: string) => `검색 방식: 단어 검색 (이유: ${reason})`;
 
 /**
- * `searchLessons`, but ranked by embedding similarity when the embedding server is on and answers.
+ * `searchLessons`, but ranked by embedding similarity and BM25 when vectors are available.
  * The first line of the answer says which method ran, and why the word search ran when it did.
- * An empty query lists titles exactly as `searchLessons` does. `child`: this is a subagent child,
- * which only uses vectors that are already cached and never builds any.
+ * An empty query lists titles exactly as `searchLessons` does. Subagent searches never embed lessons
+ * inline; `buildInChild` lets them start the background build.
  *
- * The call is bounded by the settings' `timeoutMs`: the query embedding, and any lesson embedding done
- * inline, share that one budget. Lessons that cannot be embedded within what is left are embedded by
- * a background build while this search answers with the word match. Any error in the semantic part
- * also answers with the word match, naming the error.
+ * The query embedding and any inline lesson embeddings share one `timeoutMs` budget. If some lessons
+ * still lack vectors, they are scored by BM25 alone and shown only when they have a word match.
+ * With no vectors or an error in semantic search, it answers by words and names the reason.
  */
 export async function searchLessonsSemantic(
 	dir: string,
@@ -508,57 +510,77 @@ async function semanticAnswer(
 		return lexical(`임베딩 서버를 쓸 수 없음: ${api.statusLine()}`);
 	}
 
-	const topic = searchTopic(q.topic);
-	const docs = lessonDocs(readNotesShared(dir), query.info);
-	const scoped = topic ? docs.filter((d) => d.topic === topic || d.topic.startsWith(`${topic}/`)) : docs;
+	const scoped = lessonDocs(readNotesShared(dir, searchTopic(q.topic)), query.info);
 	if (!scoped.length) return lexical("검색할 교훈이 없음");
 	const cached = readSharedVectorCache(dir, query.info, !!opts.child);
-	let { vectors, missing } = prepareVectors(scoped, cached);
+	const vectors = scoped.map((d) => cached.get(d.key));
+	const missing: LessonDoc[] = [];
+	for (let i = 0; i < vectors.length; i++) if (!vectors[i]) missing.push(scoped[i]);
+	let missingCount = missing.length;
 	if (missing.length) {
-		if (opts.child) return lexical(`교훈 ${missing.length}개의 벡터가 캐시에 없음 (하위 에이전트는 벡터를 만들지 않음)`);
-		const background = (why: string) => {
-			const started = startBuild(dir, query.info, getEmbedding, opts.blocked);
-			const progress = started || pendingBuild(dir) ? "백그라운드에서 만드는 중" : "다른 세션이 만드는 중";
-			return lexical(`교훈 ${missing.length}개의 벡터가 아직 없음 (${why ? `${why}, ` : ""}${progress})`);
-		};
-		if (missing.length > INLINE_MAX) return background("");
-		// This process already builds the vault: the build embeds the lessons, not this search.
-		if (pendingBuild(dir)) return background("");
 		const off = opts.blocked?.();
 		if (off) return lexical(off);
-		const left = timeoutMs - (Date.now() - t0);
-		if (left < INLINE_MIN_LEFT_MS) return background("이 검색의 시간 예산을 다 씀");
-		const r = await api.embedDocuments(missing.map((d) => ({ title: d.title, text: d.text })), { deadlineMs: left });
-		if (!r) {
-			const st = api.status();
-			// Server paused: nothing to start now. Otherwise the budget ran out, so the background build takes over.
-			if (st.retryAt || st.docRetryAt || st.state === "unreachable" || st.state === "invalid") return lexical(`교훈 벡터를 만들지 못함: ${api.statusLine(st)}`);
-			return background("시간 예산 안에 만들지 못함");
+		const background = (why = "") => {
+			const started = startBuild(dir, query.info, getEmbedding, opts.blocked);
+			if (missingCount < scoped.length) return undefined;
+			const progress = started || pendingBuild(dir) ? "백그라운드에서 만드는 중" : "다른 세션이 만드는 중";
+			return `교훈 ${missing.length}개의 벡터가 아직 없음 (${why ? `${why}, ` : ""}${progress})`;
+		};
+		let fallback: string | undefined;
+		if (opts.child) {
+			if (opts.buildInChild) startBuild(dir, query.info, getEmbedding, opts.blocked);
+			if (missingCount === scoped.length) fallback = `교훈 ${missingCount}개의 벡터가 캐시에 없음 (하위 에이전트는 벡터를 만들지 않음)`;
+		} else {
+			const left = timeoutMs - (Date.now() - t0);
+			// If this process already builds the vault, let that build embed the lessons.
+			if (missing.length > INLINE_MAX || pendingBuild(dir)) {
+				fallback = background();
+			} else if (left < INLINE_MIN_LEFT_MS) {
+				fallback = background("이 검색의 시간 예산을 다 씀");
+			} else {
+				const r = await api.embedDocuments(missing.map((d) => ({ title: d.title, text: d.text })), { deadlineMs: left });
+				if (!r) {
+					const st = api.status();
+					// Server paused: nothing to start now. Otherwise the background build takes over.
+					if (st.retryAt || st.docRetryAt || st.state === "unreachable" || st.state === "invalid") {
+						if (missingCount === scoped.length) fallback = `교훈 벡터를 만들지 못함: ${api.statusLine(st)}`;
+					} else {
+						fallback = background("시간 예산 안에 만들지 못함");
+					}
+				} else {
+					if (r.info.model !== query.info.model || r.info.dim !== query.info.dim || r.info.docFormat !== query.info.docFormat) return lexical("서버의 모델이 도중에 바뀜");
+					const added = new Map(missing.map((d, i) => [d.key, r.vectors[i]] as const));
+					for (let i = 0; i < vectors.length; i++) if (!vectors[i]) vectors[i] = added.get(scoped[i].key);
+					missingCount = 0;
+					try {
+						// Wait for the cache lock only as long as this search's budget lasts, never past it.
+						const budgetLeft = timeoutMs - (Date.now() - t0);
+						writeVectors(dir, query.info, added, undefined, Math.min(INLINE_LOCK_WAIT_MS, budgetLeft));
+					} catch {
+						// The answer does not depend on the cache file; the next search or the background build writes the vectors.
+					}
+				}
+			}
 		}
-		if (r.info.model !== query.info.model || r.info.dim !== query.info.dim || r.info.docFormat !== query.info.docFormat) return lexical("서버의 모델이 도중에 바뀜");
-		const added = new Map(missing.map((d, i) => [d.key, r.vectors[i]] as const));
-		vectors = scoped.map((d) => added.get(d.key) ?? cached.get(d.key)!);
-		try {
-			// Wait for the cache lock only as long as this search's budget lasts, never past it.
-			const budgetLeft = timeoutMs - (Date.now() - t0);
-			writeVectors(dir, query.info, added, undefined, Math.min(INLINE_LOCK_WAIT_MS, budgetLeft));
-		} catch {
-			// The answer does not depend on the cache file; the next search or the background build writes the vectors.
-		}
+		if (fallback) return lexical(fallback);
 	}
 	const limit = searchLimit(q.limit);
-	// One ranking serves both the answer and the old-default size: the best k are a prefix of the best max(k, SEARCH_LEGACY_LIMIT).
 	const noLimit = requestedSearchLimit(q.limit) === null;
-	const ranked = api.topK(query.vectors[0], vectors, noLimit ? Math.max(limit, SEARCH_LEGACY_LIMIT) : limit);
+	const ranked = rankHybridLessons(q.query, scoped, query.vectors[0], vectors);
+	const suffix = missingCount ? ` · 벡터가 없는 ${missingCount}개는 단어 일치로 비교` : "";
 	const render = (n: number): { text: string; returned: number } => {
-		const top = ranked.slice(0, n);
-		const head = `검색 방식: 의미 검색 (${query.info.model}) · 교훈 ${scoped.length}개 중 ${top.length}개 표시`;
-		const blocks = top.map((t) => show(scoped[t.index].topic, scoped[t.index].lesson));
+		const shown = Math.min(n, ranked.length);
+		const head = `검색 방식: 의미 검색 + 단어 점수 (${query.info.model}) · 교훈 ${scoped.length}개 중 ${shown}개 표시${suffix}`;
+		const blocks: string[] = [];
+		for (let i = 0; i < shown; i++) {
+			const doc = scoped[ranked[i]];
+			blocks.push(show(doc.topic, doc.lesson));
+		}
 		const text = truncateBytes(`${head}\n${REFERENCE_NOTICE}\n\n${blocks.join("\n\n")}`, SEARCH_MAX_BYTES);
 		return { text, returned: wholeBlocks(blocks, text) };
 	};
 	const { text, returned } = render(limit);
-	// With no more results than `limit`, the old default shows the same results: no second render.
-	const sameAsOld = limit === SEARCH_LEGACY_LIMIT || ranked.length <= limit;
+	// If both limits show every result, there is no second render.
+	const sameAsOld = limit === SEARCH_LEGACY_LIMIT || ranked.length <= Math.min(limit, SEARCH_LEGACY_LIMIT);
 	return { text, returned, legacyText: noLimit ? (sameAsOld ? text : render(SEARCH_LEGACY_LIMIT).text) : null };
 }

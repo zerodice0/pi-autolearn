@@ -66,7 +66,7 @@ export const MAX_NEXT_ITEMS = 200;
 
 // ---------------------------------------------------------------- reading answers
 
-const SEMANTIC_HEAD = /^검색 방식: 의미 검색 \((.*?)\)/;
+const SEMANTIC_HEAD = /^검색 방식: 의미 검색(?: \+ 단어 점수)? \((.*?)\)/;
 /** The reason may hold a newline (a server message), so it runs to the first ")" that ends the line before the blank line. */
 const LEXICAL_HEAD = /^검색 방식: 단어 검색 \(이유: ([\s\S]*?)\)(?:\n\n|\s*$)/;
 
@@ -77,6 +77,13 @@ export function parseMethod(text: string): { method: Method; model?: string; rea
 	const l = LEXICAL_HEAD.exec(text);
 	if (l) return { method: "lexical", reason: l[1] };
 	return { method: "unlabelled" };
+}
+
+/** Replay needs all vectors for the embedding-assisted ranking; logs also count partial answers as semantic. */
+export function replayUnavailableReason(text: string): string | undefined {
+	const first = text.split("\n", 1)[0] ?? "";
+	if (!SEMANTIC_HEAD.test(first)) return first;
+	return / · (벡터가 없는 \d+개는 단어 일치로 비교)$/.exec(first)?.[1];
 }
 
 /** The reason without numbers, parenthesised details and the server's own message, so equal causes group together. */

@@ -1,5 +1,5 @@
-// lesson_search with semantic ranking: the answer's first line, the fallback to word search with its
-// reason, the per-host vector cache, who may build it, and the wiring in index.ts.
+// lesson_search with semantic ranking: partial results and word fallback, the per-host vector cache,
+// who may build it, and the wiring in index.ts.
 import { test, expect, beforeAll, afterAll, beforeEach } from "bun:test";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
@@ -10,8 +10,9 @@ import {
 	type EmbeddingInfo, type EmbeddingSettings, type EmbeddingStatus, type EmbedOptions,
 } from "../embedding-link.ts";
 import { readNotes, serializeNote, searchLessons, type Note } from "../lessons.ts";
+import { rankHybridLessons } from "../hybrid-rank.ts";
 import { closestPairs, NeighborCache, registerOwnedVector } from "../neighbors.ts";
-import { cacheBase, cachedTidyVectors, INLINE_MAX, pendingBuild, searchLessonsSemantic, tidyVectors, writeVectors } from "../semantic.ts";
+import { cacheBase, cachedTidyVectors, INLINE_MAX, pendingBuild, searchLessonsSemantic, searchLessonsSemanticDetail, tidyVectors, writeVectors } from "../semantic.ts";
 
 const repo = path.resolve(import.meta.dir, "..");
 let suiteDir: string;
@@ -118,14 +119,14 @@ const seed = () => {
 	writeNote("tools", [lesson("garage", "the automobile needs repeat checks"), lesson("misc", "unrelated words about weather")]);
 };
 
-test("semantic: lessons are ranked by meaning, not by shared words, and the first line says so", async () => {
+test("semantic: a query without shared words still ranks by meaning", async () => {
 	seed();
 	const s = fakeEmbedding();
 	const q = { query: "vehicle again" };
 	// No lesson has the words "vehicle" or "again": the word search finds nothing.
 	expect(searchLessons(dir, q)).toContain("일치하는 교훈이 없습니다");
 	const out = await search(s.api, q);
-	expect(firstLine(out)).toBe("검색 방식: 의미 검색 (test/embed-1) · 교훈 4개 중 4개 표시");
+	expect(firstLine(out)).toBe("검색 방식: 의미 검색 + 단어 점수 (test/embed-1) · 교훈 4개 중 4개 표시");
 	expect(titles(out)[0]).toBe("garage");
 	expect(titles(out)).toHaveLength(4);
 	expect(titles(await search(s.api, { query: "vehicle again", limit: 2 }))).toHaveLength(2);
@@ -137,21 +138,70 @@ test("semantic: lessons are ranked by meaning, not by shared words, and the firs
 	expect(firstLine(await search(s.api, { query: "vehicle", topic: "nope" }))).toContain("이유: 검색할 교훈이 없음");
 });
 
-test("semantic: the 8KB cap and an empty query behave as before", async () => {
-	writeNote("big", Array.from({ length: 20 }, (_, i) => lesson(`l${i}`, `car ${"x".repeat(900)} ${i}`)));
+test("ranking: an exact port and file name outrank similar identifiers and a closer vector", () => {
+	const docs = [
+		{ title: "network setup", text: "tools\nconfiguration guide" },
+		{ title: "127.0.0.1:18765 settings.toml", text: "tools\nconfiguration guide" },
+		{ title: "127.0.0.1/18765 settings:toml", text: "tools\nconfiguration guide" },
+	];
+	const q = Float32Array.of(1, 0);
+	const vectors = [Float32Array.of(0, 1), Float32Array.of(0.99, Math.sqrt(1 - 0.99 ** 2)), q];
+	expect(rankHybridLessons("unshared", docs, q, vectors)).toEqual([2, 1, 0]);
+	expect(rankHybridLessons("127.0.0.1:18765 settings.toml", docs, q, vectors)).toEqual([1, 2, 0]);
+});
+
+test("ranking: when both score spans are zero, ties preserve the input order", () => {
+	const docs = [
+		{ title: "car repair", text: "tools\nservice" },
+		{ title: "car maintenance", text: "tools\ninspection" },
+		{ title: "car checks", text: "tools\ntesting" },
+	];
+	const q = Float32Array.of(1, 0);
+	expect(rankHybridLessons("car", docs, q, [q, q, q])).toEqual([0, 1, 2]);
+});
+
+test("semantic: uncached matches use only the word score; uncached non-matches are absent", async () => {
+	const cached = [lesson("handbook", "vehicle service"), lesson("notes", "weather")];
+	writeNote("tools", cached);
+	const s = fakeEmbedding();
+	const q = { query: "car", limit: 4 };
+	await search(s.api, q);
+	writeNote("tools", [...cached, lesson("car instructions", "weather"), lesson("unmatched", "rain")]);
+	const out = await search(s.api, q, { child: true });
+	expect(firstLine(out)).toBe("검색 방식: 의미 검색 + 단어 점수 (test/embed-1) · 교훈 4개 중 3개 표시 · 벡터가 없는 2개는 단어 일치로 비교");
+	expect(titles(out)).toEqual(["car instructions", "handbook", "notes"]);
+});
+
+test("semantic: both rankings respect topic group scope", async () => {
+	const outside = lesson("outside vector", "automobile maintenance");
+	writeNote("other", [outside]);
+	writeNote("repair/ios", [lesson("cached", "automobile")]);
+	const s = fakeEmbedding();
+	await search(s.api, { query: "car" });
+	writeNote("other", [outside, lesson("car repair", "vehicle")]);
+	writeNote("repair/linux", [lesson("in scope", "car")]);
+	const out = await search(s.api, { query: "car", topic: " REPAIR ", limit: 2 }, { child: true });
+	expect(firstLine(out)).toBe("검색 방식: 의미 검색 + 단어 점수 (test/embed-1) · 교훈 2개 중 2개 표시 · 벡터가 없는 1개는 단어 일치로 비교");
+	expect(titles(out)).toEqual(["in scope", "cached"]);
+});
+
+test("semantic: the 8KB cap counts only whole results in a partial answer; empty queries still list topics", async () => {
+	const body = `car ${"가".repeat(900)}`;
+	writeNote("big", Array.from({ length: 20 }, (_, i) => lesson(`l${i}`, `${body} ${i}`)));
 	const s = fakeEmbedding();
 	await search(s.api, { query: "car" }); // 20 > 16: starts the fill
 	await pendingBuild(dir);
-	const out = await search(s.api, { query: "car", limit: 20 });
-	expect(firstLine(out)).toContain("의미 검색");
-	expect(Buffer.byteLength(out)).toBeLessThanOrEqual(8 * 1024);
-	expect(out).toContain("8KB에서 잘림");
+	writeNote("extra", [lesson("car instructions", body)]);
+	const out = await searchLessonsSemanticDetail(dir, { query: "car", limit: 20 }, { embedding: s.api, child: true });
+	expect(firstLine(out.text)).toContain("교훈 21개 중 20개 표시 · 벡터가 없는 1개는 단어 일치로 비교");
+	expect(titles(out.text)[0]).toBe("car instructions");
+	expect(Buffer.byteLength(out.text)).toBeLessThanOrEqual(8 * 1024);
+	expect(out.text).toContain("8KB에서 잘림");
+	expect(out.returned).toBe(2);
 	// An empty query lists titles exactly like searchLessons, with no method line.
 	expect(await search(s.api, { query: "", topic: "big" })).toBe(searchLessons(dir, { query: "", topic: "big" }));
 	expect(await search(s.api, { query: "  " })).toBe(searchLessons(dir, { query: "  " }));
 });
-
-
 
 test("fallback: no provider, off, unset, invalid, unreachable and loading share the word-search path", async () => {
 	seed();
@@ -244,11 +294,16 @@ test("cache: a changed model, dimension or document format drops the cache and e
 	expect(JSON.parse(fs.readFileSync(file, "utf8")).dim).toBe(512);
 });
 
-test("cache: many missing lessons are answered by word search while the cache fills in the background", async () => {
-	writeNote("many", Array.from({ length: INLINE_MAX + 5 }, (_, i) => lesson(`item ${i}`, `car number ${i}`)));
+test("cache: many missing lessons get a partial answer while the cache fills in the background", async () => {
+	const cached = lesson("garage", "automobile controls");
+	writeNote("many", [cached]);
 	const s = fakeEmbedding();
-	const first = await search(s.api, { query: "car" });
-	expect(firstLine(first)).toContain(`이유: 교훈 ${INLINE_MAX + 5}개의 벡터가 아직 없음 (백그라운드에서 만드는 중)`);
+	await search(s.api, { query: "car" });
+	s.docTitles.length = 0;
+	writeNote("many", [cached, ...Array.from({ length: INLINE_MAX + 5 }, (_, i) => lesson(`item ${i}`, `${i === 0 ? "car" : "weather"} number ${i}`))]);
+	const first = await search(s.api, { query: "car", limit: 5 });
+	expect(firstLine(first)).toBe(`검색 방식: 의미 검색 + 단어 점수 (test/embed-1) · 교훈 ${INLINE_MAX + 6}개 중 2개 표시 · 벡터가 없는 ${INLINE_MAX + 5}개는 단어 일치로 비교`);
+	expect(titles(first)).toEqual(["item 0", "garage"]);
 	await pendingBuild(dir);
 	expect(pendingBuild(dir)).toBeUndefined();
 	expect(s.docTitles).toHaveLength(INLINE_MAX + 5);
@@ -371,22 +426,27 @@ test("budget: a busy cache lock is not waited for once the budget is spent, and 
 	expect(Object.keys(vectors)).toHaveLength(4); // the new lesson was not saved; the next search does
 });
 
-test("budget: while this process builds the vault, a search does not embed documents inline", async () => {
-	writeNote("many", Array.from({ length: INLINE_MAX + 4 }, (_, i) => lesson(`item ${i}`, `car number ${i}`)));
-	writeNote("few", [lesson("one", "automobile alone"), lesson("two", "vehicle alone")]);
+test("budget: while this process builds the vault, a search uses existing vectors instead of embedding inline", async () => {
+	const cached = lesson("one", "automobile alone");
+	writeNote("few", [cached]);
 	const s = fakeEmbedding({ timeoutMs: 5000 });
+	await search(s.api, { query: "car" });
+	s.docCalls.length = 0;
+	writeNote("many", Array.from({ length: INLINE_MAX + 4 }, (_, i) => lesson(`item ${i}`, `car number ${i}`)));
+	writeNote("few", [cached, lesson("two", "vehicle alone")]);
 	const gate = Promise.withResolvers<void>();
 	const docs = s.api.embedDocuments;
 	s.api.embedDocuments = async (...args) => {
-		await gate.promise;
+		if (args[1]?.deadlineMs === undefined) await gate.promise;
 		return docs(...args);
 	};
 	try {
 		const first = await search(s.api, { query: "car", topic: "many" });
 		expect(firstLine(first)).toContain("백그라운드에서 만드는 중");
 		expect(pendingBuild(dir)).toBeDefined();
-		const second = await search(s.api, { query: "car", topic: "few" });
-		expect(firstLine(second)).toContain("교훈 2개의 벡터가 아직 없음 (백그라운드에서 만드는 중)");
+		const second = await search(s.api, { query: "car", topic: "few", limit: 2 });
+		expect(firstLine(second)).toBe("검색 방식: 의미 검색 + 단어 점수 (test/embed-1) · 교훈 2개 중 1개 표시 · 벡터가 없는 1개는 단어 일치로 비교");
+		expect(titles(second)).toEqual(["one"]);
 	} finally {
 		gate.resolve();
 		await pendingBuild(dir);
@@ -397,8 +457,9 @@ test("budget: while this process builds the vault, a search does not embed docum
 test("child: a subagent child uses cached vectors and never embeds documents or writes the cache", async () => {
 	seed();
 	const s = fakeEmbedding();
-	const cold = await search(s.api, { query: "vehicle" }, { child: true });
-	expect(firstLine(cold)).toContain("이유: 교훈 4개의 벡터가 캐시에 없음");
+	const cold = await search(s.api, { query: "codesign" }, { child: true });
+	expect(firstLine(cold)).toBe("검색 방식: 단어 검색 (이유: 교훈 4개의 벡터가 캐시에 없음 (하위 에이전트는 벡터를 만들지 않음))");
+	expect(cold.split("\n").slice(2).join("\n")).toBe(searchLessons(dir, { query: "codesign" }));
 	expect(s.docTitles).toEqual([]);
 	expect(fs.existsSync(`${cacheBase(dir)}.json`)).toBe(false);
 	// A parent session fills the cache; the child then ranks by meaning without a document request.
@@ -407,11 +468,12 @@ test("child: a subagent child uses cached vectors and never embeds documents or 
 	const warm = await search(s.api, { query: "vehicle" }, { child: true });
 	expect(firstLine(warm)).toContain("의미 검색");
 	expect(s.docCalls).toHaveLength(docRequests);
-	// A lesson changed after that: the child falls back instead of embedding it, and does not touch the cache.
+	// A lesson changed after that: the child keeps ranking cached lessons and does not touch the cache.
 	const cacheBefore = fs.readFileSync(`${cacheBase(dir)}.json`, "utf8");
 	writeNote("tools", [lesson("garage", "changed body"), lesson("misc", "unrelated words about weather")]);
-	const changed = await search(s.api, { query: "vehicle" }, { child: true });
-	expect(firstLine(changed)).toContain("교훈 1개의 벡터가 캐시에 없음");
+	const changed = await search(s.api, { query: "vehicle", limit: 4 }, { child: true });
+	expect(firstLine(changed)).toBe("검색 방식: 의미 검색 + 단어 점수 (test/embed-1) · 교훈 4개 중 3개 표시 · 벡터가 없는 1개는 단어 일치로 비교");
+	expect(titles(changed).sort()).toEqual(["misc", "signing", "simulator"]);
 	expect(fs.readFileSync(`${cacheBase(dir)}.json`, "utf8")).toBe(cacheBefore);
 	// Many missing: the child does not start a build either.
 	writeNote("many", Array.from({ length: INLINE_MAX + 3 }, (_, i) => lesson(`item ${i}`, `car ${i}`)));
@@ -459,7 +521,7 @@ test("neighbors: a changed unregistered row is not mistaken for an unchanged inp
 
 // ---------------------------------------------------------------- wiring in index.ts
 
-function fakePi(hasUI: boolean, provider: () => EmbeddingApi | undefined, ui: object = {}) {
+function fakePi(hasUI: boolean, provider: () => EmbeddingApi | undefined, ui: object = {}, options?: Parameters<typeof autolearn>[1]) {
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	const handlers = new Map<string, ((e: any, c: any) => unknown)[]>();
 	const tools = new Map<string, any>();
@@ -489,7 +551,8 @@ function fakePi(hasUI: boolean, provider: () => EmbeddingApi | undefined, ui: ob
 		for (const h of handlers.get(name) ?? []) last = (await h({ type: name, ...event }, ctx)) ?? last;
 		return last;
 	};
-	autolearn(pi as any);
+	// This fake implements only the extension hooks exercised here.
+	autolearn(pi as unknown as Parameters<typeof autolearn>[0], options);
 	return { emit, tools, commands, ctx, notes, entries };
 }
 
@@ -565,24 +628,59 @@ test("wiring: only status probes the provider; other commands display cached sta
 	expect(s.probes()).toBe(1);
 });
 
-test("wiring: a subagent child process never gets documents embedded for it", async () => {
+test("wiring: a pi child returns partial results without starting a build; an omp child fills the cache in the background", async () => {
 	seed();
 	configure();
 	const s = fakeEmbedding();
+	await search(s.api, { query: "vehicle" });
+	s.docCalls.length = 0;
+	const q = { query: "vehicle", limit: 2 };
+	writeNote("extra", [lesson("vehicle tuning", "new instructions")]);
+	let piResult: string;
 	process.env.PI_SUBAGENT_CHILD = "1";
-	const child = fakePi(false, () => s.api);
+	try {
+		const child = fakePi(false, () => s.api);
+		await child.emit("session_start");
+		piResult = (await child.tools.get("lesson_search").execute("1", q)).content[0].text;
+	} finally {
+		delete process.env.PI_SUBAGENT_CHILD;
+	}
+	expect(firstLine(piResult)).toBe("검색 방식: 의미 검색 + 단어 점수 (test/embed-1) · 교훈 5개 중 2개 표시 · 벡터가 없는 1개는 단어 일치로 비교");
+	expect(titles(piResult)).toEqual(["vehicle tuning", "garage"]);
+	expect(pendingBuild(dir)).toBeUndefined();
+	expect(s.docCalls).toEqual([]);
+
+	const gate = Promise.withResolvers<void>();
+	const docs = s.api.embedDocuments;
+	s.api.embedDocuments = async (...args) => {
+		if (args[1]?.deadlineMs === undefined) await gate.promise;
+		return docs(...args);
+	};
+	const child = fakePi(false, () => s.api, {}, { omp: true });
+	child.ctx.agent = { kind: "sub" };
 	await child.emit("session_start");
-	const out = await child.tools.get("lesson_search").execute("1", { query: "vehicle" });
-	expect(firstLine(out.content[0].text)).toContain("캐시에 없음");
-	expect(s.docTitles).toEqual([]);
-	delete process.env.PI_SUBAGENT_CHILD;
+	try {
+		const out = await child.tools.get("lesson_search").execute("2", q);
+		expect(out.content[0].text).toBe(piResult);
+		expect(pendingBuild(dir)).toBeDefined();
+	} finally {
+		gate.resolve();
+		await pendingBuild(dir);
+	}
+	expect(s.docCalls).toEqual([{ timeoutMs: 30_000, batch: 16 }]);
+	const warm = await child.tools.get("lesson_search").execute("3", q);
+	expect(firstLine(warm.content[0].text)).toBe("검색 방식: 의미 검색 + 단어 점수 (test/embed-1) · 교훈 5개 중 2개 표시");
 });
 
 // ---------------------------------------------------------------- time budget and errors
 
-test("budget: a failed inline embedding uses the remaining budget and hands off to a background batch", async () => {
+test("budget: a failed inline embedding returns partial results and hands off to a background batch", async () => {
 	seed();
 	const s = fakeEmbedding({ timeoutMs: 600 });
+	await search(s.api, { query: "vehicle" });
+	s.queryCalls.length = 0;
+	s.docCalls.length = 0;
+	writeNote("extra", [lesson("vehicle tuning", "new instructions")]);
 	const docs = s.api.embedDocuments;
 	const deadlines: number[] = [];
 	s.api.embedDocuments = async (items, opts) => {
@@ -592,8 +690,9 @@ test("budget: a failed inline embedding uses the remaining budget and hands off 
 		}
 		return docs(items, opts);
 	};
-	const out = await search(s.api, { query: "vehicle" });
-	expect(firstLine(out)).toContain("시간 예산 안에 만들지 못함, 백그라운드에서 만드는 중");
+	const out = await search(s.api, { query: "vehicle", limit: 2 });
+	expect(firstLine(out)).toBe("검색 방식: 의미 검색 + 단어 점수 (test/embed-1) · 교훈 5개 중 2개 표시 · 벡터가 없는 1개는 단어 일치로 비교");
+	expect(titles(out)).toEqual(["vehicle tuning", "garage"]);
 	expect(s.queryCalls).toEqual([{ deadlineMs: 600 }]);
 	expect(deadlines).toHaveLength(1);
 	expect(deadlines[0]).toBeGreaterThanOrEqual(250);
@@ -601,6 +700,41 @@ test("budget: a failed inline embedding uses the remaining budget and hands off 
 	await pendingBuild(dir);
 	expect(s.docCalls).toEqual([{ timeoutMs: 30_000, batch: 16 }]);
 	expect(firstLine(await search(s.api, { query: "vehicle" }))).toContain("의미 검색");
+});
+
+test("budget: when no inline time remains, a partial answer leaves document embedding to the background", async () => {
+	writeNote("tools", [lesson("garage", "automobile")]);
+	const s = fakeEmbedding();
+	await search(s.api, { query: "vehicle" });
+	s.settings.timeoutMs = 249;
+	s.docCalls.length = 0;
+	writeNote("extra", [lesson("vehicle tuning", "new instructions")]);
+	const out = await search(s.api, { query: "vehicle", limit: 2 });
+	await pendingBuild(dir);
+	expect(firstLine(out)).toContain("벡터가 없는 1개는 단어 일치로 비교");
+	expect(titles(out)).toEqual(["vehicle tuning", "garage"]);
+	expect(s.docCalls).toEqual([{ timeoutMs: 30_000, batch: 16 }]);
+});
+
+test("errors: document backoff leaves a partial answer without starting another batch", async () => {
+	writeNote("tools", [lesson("garage", "automobile")]);
+	const s = fakeEmbedding();
+	await search(s.api, { query: "vehicle" });
+	writeNote("extra", [lesson("vehicle tuning", "new instructions")]);
+	const deadlines: (EmbedOptions | undefined)[] = [];
+	s.api.embedDocuments = async (_items, opts) => {
+		deadlines.push(opts);
+		s.status.docRetryAt = Date.now() + 30_000;
+		return undefined;
+	};
+	const q = { query: "vehicle", limit: 2 };
+	const out = await search(s.api, q);
+	expect(firstLine(out)).toBe("검색 방식: 의미 검색 + 단어 점수 (test/embed-1) · 교훈 2개 중 2개 표시 · 벡터가 없는 1개는 단어 일치로 비교");
+	expect(titles(out)).toEqual(["vehicle tuning", "garage"]);
+	expect(pendingBuild(dir)).toBeUndefined();
+	expect(deadlines).toEqual([{ deadlineMs: expect.any(Number) }]);
+	const cold = await search(s.api, { ...q, topic: "extra" });
+	expect(firstLine(cold)).toContain("단어 검색 (이유: 교훈 벡터를 만들지 못함:");
 });
 
 test("errors: a failure inside the semantic part answers by word search and names the error", async () => {
@@ -659,6 +793,29 @@ const withLimitEnv = async (value: string | undefined, fn: () => Promise<void>) 
 	}
 };
 
+test("semantic: the legacy answer uses the same merged order at its own limit", async () => {
+	const cached = Array.from({ length: 9 }, (_, i) => lesson(`car ${i}`, "automobile"));
+	writeNote("cars", cached);
+	const s = fakeEmbedding();
+	const q = { query: "car" };
+	await search(s.api, q);
+	writeNote("cars", [...cached, lesson("car new", "car tuning")]);
+	const opts = { embedding: s.api, child: true };
+	const old = await search(s.api, { ...q, limit: 8 }, { child: true });
+	expect(titles(old)[0]).toBe("car new");
+	await withLimitEnv(undefined, async () => {
+		const out = await searchLessonsSemanticDetail(dir, q, opts);
+		expect(titles(out.text)).toEqual(titles(old).slice(0, 5));
+		expect(out.returned).toBe(5);
+		expect(out.legacyText).toBe(old);
+	});
+	await withLimitEnv("10", async () => {
+		const out = await searchLessonsSemanticDetail(dir, q, opts);
+		expect(out.returned).toBe(10);
+		expect(out.legacyText).toBe(old);
+	});
+});
+
 test("semantic: the default is 5 results, PI_CTX_LESSON_LIMIT=0 restores 8, an explicit limit still wins", async () => {
 	manyCars();
 	const s = fakeEmbedding();
@@ -667,7 +824,7 @@ test("semantic: the default is 5 results, PI_CTX_LESSON_LIMIT=0 restores 8, an e
 	await withLimitEnv(undefined, async () => {
 		const out = await search(s.api, { query: "vehicle" });
 		expect(titles(out)).toHaveLength(5);
-		expect(firstLine(out)).toBe("검색 방식: 의미 검색 (test/embed-1) · 교훈 12개 중 5개 표시");
+		expect(firstLine(out)).toBe("검색 방식: 의미 검색 + 단어 점수 (test/embed-1) · 교훈 12개 중 5개 표시");
 		expect(titles(await search(s.api, { query: "vehicle", limit: 3 }))).toHaveLength(3);
 		expect(titles(await search(s.api, { query: "vehicle", limit: 8 }))).toHaveLength(8);
 	});

@@ -29,6 +29,7 @@ import {
 	judgeWithRetry,
 	parseResults,
 	pickSample,
+	replayUnavailableReason,
 	rng,
 } from "./search-probe-core.ts";
 
@@ -472,8 +473,8 @@ async function replay(a: Args): Promise<void> {
 		const deadline = Date.now() + 15 * 60_000;
 		for (;;) {
 			const r = await semantic.searchLessonsSemantic(dir, { query: "warm up the vector cache" }, { embedding });
-			if (r.startsWith("검색 방식: 의미 검색")) break;
-			const why = r.split("\n", 1)[0];
+			const why = replayUnavailableReason(r);
+			if (why === undefined) break;
 			if (Date.now() > deadline || !/벡터|시간|바뀜|읽는 중/.test(why)) throw new Error(`the semantic search is not available for a vault: ${why}`);
 			await semantic.pendingBuild(dir);
 			await new Promise((r) => setTimeout(r, 2000));
@@ -494,9 +495,10 @@ async function replay(a: Args): Promise<void> {
 		const q = { query: e.query, topic: e.topic, limit: e.limit };
 		const sem = await semantic.searchLessonsSemantic(dir, q, { embedding });
 		const swap = flip() < 0.5;
-		if (!sem.startsWith("검색 방식: 의미 검색")) {
-			const why = sem.split("\n", 1)[0].replace(/\d+/g, "N");
-			unavailable.set(why, (unavailable.get(why) ?? 0) + 1);
+		const why = replayUnavailableReason(sem);
+		if (why !== undefined) {
+			const key = why.replace(/\d+/g, "N");
+			unavailable.set(key, (unavailable.get(key) ?? 0) + 1);
 			continue;
 		}
 		items.push({ e, lexical: parseResults(lessons.searchLessons(dir, q)), semanticList: parseResults(sem), swap });

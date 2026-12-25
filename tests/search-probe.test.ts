@@ -23,6 +23,7 @@ import {
 	pickSample,
 	redact,
 	reasonKey,
+	replayUnavailableReason,
 	requeried,
 	shuffled,
 	usage,
@@ -58,11 +59,24 @@ const session = (...lines: string[]) => lines.join("\n");
 // ---------------------------------------------------------------- parsing an answer
 
 test("parseMethod reads the first line: semantic, lexical with reason, unlabelled", () => {
-	expect(parseMethod(SEM(L1))).toEqual({ method: "semantic", model: "embeddinggemma" });
+	const semantic = { method: "semantic", model: "embeddinggemma" };
+	expect(parseMethod(SEM(L1))).toEqual(semantic);
+	expect(parseMethod(SEM(L1).replace("의미 검색 (", "의미 검색 + 단어 점수 ("))).toEqual(semantic);
 	expect(parseMethod(LEX("임베딩 서버를 쓸 수 없음: 꺼짐", L1))).toEqual({ method: "lexical", reason: "임베딩 서버를 쓸 수 없음: 꺼짐" });
 	expect(parseMethod(OLD(L1)).method).toBe("unlabelled");
 	// A reason that itself has parentheses is read to the closing one.
 	expect(parseMethod("검색 방식: 단어 검색 (이유: 교훈 3개의 벡터가 아직 없음 (백그라운드에서 만드는 중))\n\nx").reason).toBe("교훈 3개의 벡터가 아직 없음 (백그라운드에서 만드는 중)");
+});
+
+test("replay excludes partial semantic answers without changing their log classification", () => {
+	const reason = "벡터가 없는 2개는 단어 일치로 비교";
+	const hybrid = SEM(L1).replace("의미 검색 (", "의미 검색 + 단어 점수 (");
+	const partial = hybrid.replace("1개 표시\n", `1개 표시 · ${reason}\n`);
+	expect(replayUnavailableReason(partial)).toBe(reason);
+	expect(parseMethod(partial)).toEqual({ method: "semantic", model: "embeddinggemma" });
+	expect(replayUnavailableReason(`${hybrid}\n · ${reason}`)).toBeUndefined();
+	const fallback = LEX("임베딩 검색이 꺼져 있음", L1);
+	expect(replayUnavailableReason(fallback)).toBe("검색 방식: 단어 검색 (이유: 임베딩 검색이 꺼져 있음)");
 });
 
 test("reasonKey groups equal causes", () => {
